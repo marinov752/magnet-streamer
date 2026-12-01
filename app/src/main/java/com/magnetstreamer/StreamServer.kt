@@ -8,10 +8,8 @@ import fi.iki.elonen.NanoHTTPD.Response
 import org.libtorrent4j.TorrentHandle
 import org.libtorrent4j.TorrentInfo
 import java.io.ByteArrayInputStream
-import java.io.File
 import java.io.IOException
 import java.io.InputStream
-import java.io.RandomAccessFile
 
 /**
  * Tiny HTTP server on 127.0.0.1 that serves torrent files with HTTP Range support,
@@ -103,14 +101,16 @@ class StreamServer private constructor() : NanoHTTPD("127.0.0.1", 0) {
 
 /**
  * Reads a byte range of one torrent file, blocking on pieces that are not downloaded yet
- * (and putting download deadlines on them so they come first).
+ * (and putting download deadlines on them so they come first). Data is served from
+ * hash-verified piece buffers, never straight from a possibly half-written file.
  */
-private class TorrentInputStream(
+internal class TorrentInputStream(
     private val handle: TorrentHandle,
-    ti: TorrentInfo,
-    fileIndex: Int,
+    private val ti: TorrentInfo,
+    private val fileIndex: Int,
     start: Long,
     length: Long,
+    private val cancelled: () -> Boolean = { false },
 ) : InputStream() {
 
     private val fs = ti.files()
@@ -118,11 +118,12 @@ private class TorrentInputStream(
     private val fileOffset = fs.fileOffset(fileIndex)
     private val fileSize = fs.fileSize(fileIndex)
     private val lastPiece = ((fileOffset + fileSize - 1) / pieceLength).toInt()
-    private val file = File(fs.filePath(fileIndex, handle.savePath()))
     private var position = start
     private val endExclusive = start + length
-    private var raf: RandomAccessFile? = null
-    private var prioritizedPiece = -1
+
+    private var bufPiece = -1
+    private var buf: ByteArray = ByteArray(0)
+    private var bufFileStart = 0L // position within the file of buf[0]
 
     @Volatile
     private var closed = false
@@ -138,29 +139,25 @@ private class TorrentInputStream(
         if (position >= endExclusive) return -1
         if (len == 0) return 0
 
-        val absolute = fileOffset + position
-        val piece = (absolute / pieceLength).toInt()
-        if (piece != prioritizedPiece) {
+        val piece = ((fileOffset + position) / pieceLength).toInt()
+        if (piece != bufPiece) {
             TorrentEngine.prioritizeFrom(handle, piece, lastPiece, pieceLength)
-            prioritizedPiece = piece
+            val data = TorrentEngine.loadPieceSlice(handle, ti, fileIndex, piece) { closed || cancelled() }
+                ?: throw IOException("stream closed")
+            buf = data
+            bufPiece = piece
+            bufFileStart = maxOf(piece * pieceLength, fileOffset) - fileOffset
         }
-        if (!TorrentEngine.waitForPiece(handle, piece) { closed }) throw IOException("stream closed")
 
-        // Only read up to the end of this (verified) piece.
-        val pieceEnd = (piece + 1) * pieceLength
-        val n = minOf(len.toLong(), pieceEnd - absolute, endExclusive - position).toInt()
-        val f = raf ?: RandomAccessFile(file, "r").also { raf = it }
-        f.seek(position)
-        val read = f.read(b, off, n)
-        if (read > 0) position += read
-        return read
+        val inBuf = (position - bufFileStart).toInt()
+        val n = minOf(len.toLong(), (buf.size - inBuf).toLong(), endExclusive - position).toInt()
+        if (n <= 0) return -1
+        System.arraycopy(buf, inBuf, b, off, n)
+        position += n
+        return n
     }
 
     override fun close() {
         closed = true
-        try {
-            raf?.close()
-        } catch (_: IOException) {
-        }
     }
 }

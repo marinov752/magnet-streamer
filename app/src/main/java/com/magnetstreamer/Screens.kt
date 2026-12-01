@@ -24,6 +24,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Clear
@@ -46,6 +48,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -54,6 +58,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -75,10 +81,12 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.delay
 
 data class NowPlaying(
     val mediaId: String? = null,
     val title: String? = null,
+    val artist: String? = null,
     val isPlaying: Boolean = false,
     val hasItems: Boolean = false,
 )
@@ -88,9 +96,13 @@ fun rememberNowPlaying(player: Player?): State<NowPlaying> {
     val state = remember { mutableStateOf(NowPlaying()) }
     DisposableEffect(player) {
         fun update() {
+            // player.mediaMetadata merges our item metadata with tags embedded in the file
+            // (M4B title / author / cover).
+            val meta = player?.mediaMetadata
             state.value = if (player == null) NowPlaying() else NowPlaying(
                 mediaId = player.currentMediaItem?.mediaId,
-                title = player.currentMediaItem?.mediaMetadata?.title?.toString(),
+                title = (meta?.title ?: meta?.displayTitle)?.toString(),
+                artist = meta?.artist?.toString(),
                 isPlaying = player.isPlaying,
                 hasItems = player.mediaItemCount > 0,
             )
@@ -321,6 +333,18 @@ fun TorrentScreen(
         playFile(player, hash, vm.torrentName, files, file, startMs)
     }
 
+    // Embedded chapters of the playing file (M4B audiobooks) + a position ticker.
+    LaunchedEffect(now.mediaId) { vm.loadChapters(now.mediaId) }
+    val chapters = if (playingHere && vm.chaptersFor == now.mediaId) vm.chapters else emptyList()
+    var positionMs by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(controller, playingHere) {
+        while (playingHere && controller != null) {
+            positionMs = controller.currentPosition
+            delay(500)
+        }
+    }
+    val chapterIndex = chapters.indexOfLast { it.startMs <= positionMs + 500 }.coerceAtLeast(0)
+
     if (fullscreen && playingHere && controller != null) {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
             PlayerBox(controller, isVideo = true, modifier = Modifier.fillMaxSize()) { onFullscreen(false) }
@@ -354,8 +378,19 @@ fun TorrentScreen(
                     isVideo = isVideo,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .then(if (isVideo) Modifier.aspectRatio(16f / 9f) else Modifier.height(190.dp)),
+                        .then(if (isVideo) Modifier.aspectRatio(16f / 9f) else Modifier.height(240.dp)),
                 ) { onFullscreen(true) }
+                if (chapters.size > 1) {
+                    ChapterBar(chapters, chapterIndex, now.artist, positionMs, controller)
+                } else if (!isVideo) {
+                    Text(
+                        listOfNotNull(now.title, now.artist).joinToString(" · "),
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
             } else {
                 val r = vm.resume
                 val resumeFile = r?.let { rp -> files.firstOrNull { it.index == rp.fileIndex } }
@@ -395,53 +430,157 @@ fun TorrentScreen(
                     )
                 }
             } else {
-                var mediaOnly by rememberSaveable(hash) { mutableStateOf(true) }
-                val hasMedia = files.any { Media.isMedia(it.name) }
-                val shown = if (mediaOnly && hasMedia) files.filter { Media.isMedia(it.name) } else files
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 16.dp),
-                ) {
-                    if (hasMedia) {
-                        FilterChip(
-                            selected = mediaOnly,
-                            onClick = { mediaOnly = !mediaOnly },
-                            label = { Text("Media only") },
-                        )
+                val showChapters = chapters.size > 1
+                var tab by rememberSaveable(hash) { mutableIntStateOf(0) }
+                if (showChapters) {
+                    TabRow(selectedTabIndex = tab) {
+                        Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Chapters (${chapters.size})") })
+                        Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Files") })
                     }
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        "${shown.size} of ${files.size} files · ${formatBytes(files.sumOf { it.size })}",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
                 }
-
-                LazyColumn(Modifier.fillMaxSize()) {
-                    items(shown, key = { it.index }) { f ->
-                        val done = snap?.fileProgress?.getOrNull(f.index) ?: 0L
-                        FileRow(
-                            file = f,
-                            label = f.path.removePrefix(vm.torrentName + "/"),
-                            downloaded = done,
-                            isPlaying = playingFile?.index == f.index,
-                            onClick = {
-                                if (Media.isMedia(f.name)) play(f)
-                                else vm.message = "Can't play this file here — use ⋮ → Open in other app"
-                            },
-                            onPlay = { play(f) },
-                            onExternal = { openExternal(context, hash, f) },
-                            onCopyLink = {
-                                clipboard.setText(AnnotatedString(StreamServer.url(hash, f)))
-                                vm.message = "Stream link copied"
-                            },
-                        )
+                if (showChapters && tab == 0) {
+                    ChapterList(chapters, chapterIndex) { c ->
+                        controller?.seekTo(c.startMs)
+                        controller?.play()
                     }
+                } else {
+                    FileList(
+                        vm = vm,
+                        hash = hash,
+                        files = files,
+                        snap = snap,
+                        playingIndex = playingFile?.index,
+                        onPlay = { play(it) },
+                        onExternal = { openExternal(context, hash, it) },
+                        onCopyLink = {
+                            clipboard.setText(AnnotatedString(StreamServer.url(hash, it)))
+                            vm.message = "Stream link copied"
+                        },
+                    )
                 }
             }
         }
     }
 }
+
+@Composable
+fun FileList(
+    vm: MainViewModel,
+    hash: String,
+    files: List<TorrentFile>,
+    snap: Snapshot?,
+    playingIndex: Int?,
+    onPlay: (TorrentFile) -> Unit,
+    onExternal: (TorrentFile) -> Unit,
+    onCopyLink: (TorrentFile) -> Unit,
+) {
+    var mediaOnly by rememberSaveable(hash) { mutableStateOf(true) }
+    val hasMedia = files.any { Media.isMedia(it.name) }
+    val shown = if (mediaOnly && hasMedia) files.filter { Media.isMedia(it.name) } else files
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.padding(horizontal = 16.dp),
+    ) {
+        if (hasMedia) {
+            FilterChip(
+                selected = mediaOnly,
+                onClick = { mediaOnly = !mediaOnly },
+                label = { Text("Media only") },
+            )
+        }
+        Spacer(Modifier.weight(1f))
+        Text(
+            "${shown.size} of ${files.size} files · ${formatBytes(files.sumOf { it.size })}",
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
+
+    LazyColumn(Modifier.fillMaxSize()) {
+        items(shown, key = { it.index }) { f ->
+            FileRow(
+                file = f,
+                label = f.path.removePrefix(vm.torrentName + "/"),
+                downloaded = snap?.fileProgress?.getOrNull(f.index) ?: 0L,
+                isPlaying = playingIndex == f.index,
+                onClick = {
+                    if (Media.isMedia(f.name)) onPlay(f)
+                    else vm.message = "Can't play this file here. Use ⋮ → Open in other app"
+                },
+                onPlay = { onPlay(f) },
+                onExternal = { onExternal(f) },
+                onCopyLink = { onCopyLink(f) },
+            )
+        }
+    }
+}
+
+/** Current chapter with previous / next chapter buttons. */
+@Composable
+fun ChapterBar(chapters: List<Chapter>, index: Int, artist: String?, positionMs: Long, player: Player) {
+    val current = chapters[index]
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+    ) {
+        TextButton(onClick = {
+            // Like a CD player: first press restarts the chapter, a quick second press goes back one.
+            val restart = positionMs - current.startMs > 3_000 || index == 0
+            player.seekTo(if (restart) current.startMs else chapters[index - 1].startMs)
+        }) { Text("⏮", fontSize = 22.sp) }
+        Column(Modifier.weight(1f)) {
+            Text(
+                current.title,
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                listOfNotNull("Chapter ${index + 1} of ${chapters.size}", artist).joinToString(" · "),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        TextButton(
+            onClick = { player.seekTo(chapters[index + 1].startMs) },
+            enabled = index + 1 < chapters.size,
+        ) { Text("⏭", fontSize = 22.sp) }
+    }
+}
+
+@Composable
+fun ChapterList(chapters: List<Chapter>, current: Int, onSelect: (Chapter) -> Unit) {
+    val listState = rememberLazyListState()
+    LaunchedEffect(chapters) { listState.scrollToItem((current - 2).coerceAtLeast(0)) }
+    LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+        itemsIndexed(chapters) { i, c ->
+            val active = i == current
+            ListItem(
+                leadingContent = {
+                    Text(
+                        if (active) "🔊" else "${i + 1}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.width(32.dp),
+                    )
+                },
+                headlineContent = {
+                    Text(
+                        c.title,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        fontWeight = if (active) FontWeight.Bold else null,
+                        color = if (active) MaterialTheme.colorScheme.primary else Color.Unspecified,
+                    )
+                },
+                trailingContent = { Text(formatDuration(c.startMs), style = MaterialTheme.typography.bodySmall) },
+                modifier = Modifier.clickable { onSelect(c) },
+            )
+        }
+    }
+}
+
 
 @Composable
 fun FileRow(
@@ -561,17 +700,16 @@ fun playFile(
     }
     val items = playlist.map { f ->
         val url = StreamServer.url(hash, f)
+        val fileTitle = f.name.substringBeforeLast('.')
+        val meta = MediaMetadata.Builder().setDisplayTitle(fileTitle)
+        // M4B files carry their own title / author / cover: don't override them.
+        // For other files (e.g. one MP3 per chapter) the file name is the best title.
+        if (Media.ext(f.name) != "m4b") meta.setTitle(fileTitle)
         MediaItem.Builder()
             .setMediaId(PlaybackService.mediaId(hash, f.index))
             .setUri(url)
             .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(Uri.parse(url)).build())
-            .setMediaMetadata(
-                MediaMetadata.Builder()
-                    .setTitle(f.name.substringBeforeLast('.'))
-                    .setArtist(torrentName)
-                    .setAlbumTitle(torrentName)
-                    .build()
-            )
+            .setMediaMetadata(meta.build())
             .build()
     }
     player.setMediaItems(items, playlist.indexOf(file).coerceAtLeast(0), startMs)

@@ -21,8 +21,13 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      - name: Build APK
-        run: gradle assembleRelease -PwithX86
+      - name: Generate test audiobooks (ffmpeg)
+        run: bash .github/make-test-audiobooks.sh "$RUNNER_TEMP/test-media"
+
+      - name: Unit tests + build APK
+        env:
+          TEST_MEDIA_DIR: ${{ runner.temp }}/test-media
+        run: gradle testReleaseUnitTest assembleRelease -PwithX86
 
       - name: Enable KVM
         run: |

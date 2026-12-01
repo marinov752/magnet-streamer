@@ -6,7 +6,9 @@ on:
     paths-ignore:
       - "**.md"
       - ".github/smoke-test.sh"
+      - ".github/make-test-audiobooks.sh"
       - ".github/workflows/smoke-test.yml"
+      - "app/src/test/**"
   workflow_dispatch:
 
 permissions:

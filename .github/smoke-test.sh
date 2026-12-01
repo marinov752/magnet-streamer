@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs inside an Android emulator on CI: install the APK, open a magnet, play a file,
-# and check that the app fetched the file list, plays the stream, and didn't crash.
+# Runs inside an Android emulator on CI: install the APK, open a magnet, play a file, seek,
+# go to background, and fail on any crash, playback error, or playback that stops advancing.
 set -u
 OUT=smoke
 mkdir -p "$OUT"
@@ -10,11 +10,28 @@ APK=app/build/outputs/apk/release/app-release.apk
 MAGNET='magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=udp%3A%2F%2Fexplodie.org%3A6969&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&ws=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2F'
 TARGET=Sintel.mp4
 
-fail() { echo "SMOKE TEST FAILED: $*"; adb logcat -d > "$OUT/logcat.txt"; adb exec-out screencap -p > "$OUT/failure.png"; exit 1; }
-
+save_logs() { adb logcat -d > "$OUT/logcat.txt"; adb shell dumpsys media_session > "$OUT/media_session.txt"; }
+fail() { echo "SMOKE TEST FAILED: $*"; save_logs; adb exec-out screencap -p > "$OUT/failure.png"; exit 1; }
+alive() { adb shell pidof $PKG > /dev/null; }
 dump_ui() {
   adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1
   adb shell cat /sdcard/ui.xml | sed 's/<node/\n<node/g'
+}
+# Playback state of *our* media session (other system sessions are ignored).
+app_state() {
+  adb shell dumpsys media_session | awk -v p="package=$PKG" 'index($0,p){f=1} f && /state=PlaybackState/{print; exit}'
+}
+last_position() {
+  adb logcat -d -s MagnetStreamer:I | grep -o 'position=[0-9]*' | tail -1 | cut -d= -f2
+}
+check_errors() {
+  adb logcat -d > "$OUT/logcat.txt"
+  if grep -q "FATAL EXCEPTION" "$OUT/logcat.txt"; then
+    grep -A 30 "FATAL EXCEPTION" "$OUT/logcat.txt" | head -60; fail "crash ($1)"
+  fi
+  if grep -q "ExoPlayerImplInternal: Playback error" "$OUT/logcat.txt"; then
+    grep -A 12 "Playback error" "$OUT/logcat.txt" | head -30; fail "playback error ($1)"
+  fi
 }
 
 adb install -r -g "$APK" || fail "install"
@@ -25,52 +42,49 @@ echo "Waiting for the file list..."
 found=""
 for i in $(seq 1 60); do
   sleep 3
-  line=$(dump_ui | grep "$TARGET" | head -1)
-  if [ -n "$line" ]; then found="$line"; break; fi
-  if ! adb shell pidof $PKG > /dev/null; then fail "app process died while fetching metadata"; fi
+  found=$(dump_ui | grep "$TARGET" | head -1)
+  [ -n "$found" ] && break
+  alive || fail "app died while fetching metadata"
 done
 adb exec-out screencap -p > "$OUT/1-file-list.png"
 [ -n "$found" ] || fail "file list never appeared"
 echo "File list OK"
 
-# Tap the file row (centre of its bounds) to start streaming.
 b=$(echo "$found" | grep -o 'bounds="\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]"' | head -1 | grep -o '[0-9]*')
 set -- $b
-x=$(( ($1 + $3) / 2 )); y=$(( ($2 + $4) / 2 ))
-echo "Tapping $TARGET at $x,$y"
-adb shell input tap $x $y
+adb shell input tap $(( ($1 + $3) / 2 )) $(( ($2 + $4) / 2 ))
 
-echo "Waiting for playback..."
-playing=""
+echo "Waiting for playback to start..."
 for i in $(seq 1 40); do
   sleep 3
-  if adb shell dumpsys media_session | grep -q "state=PLAYING\|state=3"; then playing=yes; break; fi
-  if ! adb shell pidof $PKG > /dev/null; then fail "app process died after tapping play"; fi
+  app_state | grep -q "PLAYING" && break
+  alive || fail "app died after tapping play"
 done
-sleep 10
+app_state | grep -q "PLAYING" || fail "never started playing: $(app_state)"
+echo "Playback started"
+
+echo "Playing for 60 s..."
+sleep 60
 adb exec-out screencap -p > "$OUT/2-playing.png"
-adb shell dumpsys media_session > "$OUT/media_session.txt"
-adb logcat -d > "$OUT/logcat.txt"
+check_errors "first minute"
+pos=$(last_position); echo "position after 1 min: ${pos:-none} ms"
+[ "${pos:-0}" -gt 40000 ] || fail "playback did not advance (position=${pos:-none})"
 
-if grep -q "FATAL EXCEPTION" "$OUT/logcat.txt"; then
-  grep -A 30 "FATAL EXCEPTION" "$OUT/logcat.txt" | head -60
-  fail "crash in logcat"
-fi
-grep -iE "ExoPlaybackException|Playback error" "$OUT/logcat.txt" | head -20
-[ -n "$playing" ] || fail "player never reached PLAYING state"
-
-# Seek far ahead to exercise range requests + piece deadlines.
-adb shell input keyevent KEYCODE_MEDIA_FAST_FORWARD
-adb shell input keyevent KEYCODE_MEDIA_FAST_FORWARD
-sleep 15
+echo "Seeking forward ~2.5 min (fresh range requests + piece deadlines)..."
+for i in $(seq 1 10); do adb shell input keyevent KEYCODE_MEDIA_FAST_FORWARD; sleep 0.3; done
+sleep 30
 adb exec-out screencap -p > "$OUT/3-after-seek.png"
+check_errors "after seek"
+pos2=$(last_position); echo "position after seek: ${pos2:-none} ms"
+[ "${pos2:-0}" -gt $(( ${pos:-0} + 100000 )) ] || fail "seek did not move forward / stalled (position=${pos2:-none})"
 
-# Background playback: press Home, check the session is still playing.
+echo "Background playback..."
 adb shell input keyevent KEYCODE_HOME
-sleep 10
-adb shell dumpsys media_session > "$OUT/media_session_background.txt"
-adb logcat -d > "$OUT/logcat.txt"
-grep -q "FATAL EXCEPTION" "$OUT/logcat.txt" && fail "crash after seek/background"
-grep -q "state=PLAYING\|state=3" "$OUT/media_session_background.txt" || echo "WARNING: not playing after going to background"
+sleep 20
+check_errors "background"
+app_state | grep -q "PLAYING" || fail "stopped playing in background: $(app_state)"
+pos3=$(last_position); echo "position in background: ${pos3:-none} ms"
+[ "${pos3:-0}" -gt "${pos2:-0}" ] || fail "playback did not advance in background"
 
+save_logs
 echo "SMOKE TEST PASSED"

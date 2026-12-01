@@ -10,6 +10,9 @@ object Media {
         "mp4", "m4v", "mkv", "webm", "avi", "mov", "wmv", "flv", "ts", "m2ts", "mts", "mpg", "mpeg", "3gp", "ogv"
     )
 
+    /** MP4-container formats that can carry embedded chapters. */
+    val mp4Family = setOf("m4b", "m4a", "mp4", "m4v", "mov")
+
     fun ext(name: String) = name.substringAfterLast('.', "").lowercase(Locale.US)
     fun isAudio(name: String) = ext(name) in audioExt
     fun isVideo(name: String) = ext(name) in videoExt

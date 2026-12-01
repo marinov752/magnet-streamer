@@ -34,6 +34,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var message by mutableStateOf<String?>(null)
 
+    /** Chapters embedded in the file that is playing (M4B/M4A/MP4), keyed by media id. */
+    var chapters by mutableStateOf<List<Chapter>>(emptyList())
+        private set
+    var chaptersFor by mutableStateOf<String?>(null)
+        private set
+    private val chapterCache = HashMap<String, List<Chapter>>()
+    private var chapterJob: Job? = null
+
     private var pollJob: Job? = null
 
     init {
@@ -88,6 +96,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 delay(1000)
             }
+        }
+    }
+
+    /** Parses the embedded chapter list of the playing file in the background. */
+    fun loadChapters(mediaId: String?) {
+        if (mediaId == chaptersFor) return
+        chapterJob?.cancel()
+        chaptersFor = mediaId
+        chapters = emptyList()
+        val (hash, index) = PlaybackService.parseMediaId(mediaId) ?: return
+        chapterCache[mediaId!!]?.let { chapters = it; return }
+
+        chapterJob = viewModelScope.launch {
+            val job = coroutineContext[Job]
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val h = TorrentEngine.find(hash) ?: return@runCatching emptyList()
+                    val ti = h.torrentFile() ?: return@runCatching emptyList()
+                    val fs = ti.files()
+                    if (Media.ext(fs.fileName(index)) !in Media.mp4Family) return@runCatching emptyList()
+                    val source = ByteSource { pos, len ->
+                        TorrentEngine.readBytes(hash, index, pos, len) { job?.isActive != true }
+                    }
+                    Mp4Chapters.read(source, fs.fileSize(index))
+                }.getOrDefault(emptyList())
+            }
+            chapterCache[mediaId] = result
+            if (chaptersFor == mediaId) chapters = result
         }
     }
 

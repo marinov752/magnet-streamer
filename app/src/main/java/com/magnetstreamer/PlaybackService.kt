@@ -4,6 +4,7 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -116,8 +117,10 @@ class PlaybackService : MediaSessionService() {
         val (hash, index) = parseMediaId(item.mediaId) ?: return
         val position = player.currentPosition
         if (position <= 0) return
-        val title = item.mediaMetadata.title?.toString() ?: ""
+        val meta = player.mediaMetadata
+        val title = (meta.title ?: item.mediaMetadata.displayTitle)?.toString() ?: ""
         Prefs.savePosition(this, hash, index, position, title)
+        if (player.isPlaying) Log.i("MagnetStreamer", "playing file=$index position=$position")
     }
 
     companion object {
