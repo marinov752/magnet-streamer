@@ -179,7 +179,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         stack = listOf(Screen.Libraries)
     }
 
-    fun setCoversOnMobile(on: Boolean) {
+    fun changeCoversOnMobile(on: Boolean) {
         Prefs.setCoversOnMobileData(ctx, on)
         coversOnMobile = on
     }

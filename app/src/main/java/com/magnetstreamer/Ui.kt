@@ -441,7 +441,7 @@ fun LibraryScreen(vm: MainViewModel, player: Player?, ui: PlayerUi, nowBook: Boo
                             DropdownMenuItem(text = { Text("Libraries") }, onClick = { menu = false; vm.showLibraries() })
                             DropdownMenuItem(
                                 text = { Text((if (vm.coversOnMobile) "✓ " else "") + "Load covers on mobile data") },
-                                onClick = { vm.setCoversOnMobile(!vm.coversOnMobile); menu = false },
+                                onClick = { vm.changeCoversOnMobile(!vm.coversOnMobile); menu = false },
                             )
                             DropdownMenuItem(
                                 text = {
