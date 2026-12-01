@@ -694,6 +694,8 @@ fun BookScreen(vm: MainViewModel, book: Book, player: Player?, ui: PlayerUi, now
                                 resume != null -> "Resume"
                                 else -> "Play"
                             },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     OutlinedButton(onClick = { vm.toggleOffline(book) }, modifier = Modifier.weight(1f).height(52.dp)) {
@@ -701,7 +703,7 @@ fun BookScreen(vm: MainViewModel, book: Book, player: Player?, ui: PlayerUi, now
                             offline && downloaded >= 0.999f -> {
                                 Icon(AppIcons.Downloaded, null, tint = MaterialTheme.colorScheme.primary)
                                 Spacer(Modifier.width(6.dp))
-                                Text("Downloaded")
+                                Text("Downloaded", maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             offline -> {
                                 CircularProgressIndicator(progress = { downloaded }, modifier = Modifier.size(20.dp), strokeWidth = 2.5.dp)
@@ -711,7 +713,7 @@ fun BookScreen(vm: MainViewModel, book: Book, player: Player?, ui: PlayerUi, now
                             else -> {
                                 Icon(AppIcons.Download, null)
                                 Spacer(Modifier.width(6.dp))
-                                Text("Download")
+                                Text("Download", maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }

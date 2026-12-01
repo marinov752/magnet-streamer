@@ -24,6 +24,7 @@ import org.libtorrent4j.swig.byte_vector
 import org.libtorrent4j.swig.error_code
 import org.libtorrent4j.swig.int_bitfield_map
 import org.libtorrent4j.swig.libtorrent
+import org.libtorrent4j.swig.settings_pack
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -150,6 +151,11 @@ object TorrentEngine {
                 .activeLimit(16)
             // Big libraries have big metadata (thousands of files); libtorrent4j's default is 2 MB.
             settings.setMaxMetadataSize(64 * 1024 * 1024)
+            // Between reads nothing is wanted, so libtorrent sees the torrent as "finished" and
+            // seeds drop us as redundant. Keep connections from our side, and reconnect within a
+            // second (default: 60 s) as soon as a read wants pieces again.
+            settings.setBoolean(settings_pack.bool_types.close_redundant_connections.swigValue(), false)
+            settings.setInteger(settings_pack.int_types.min_reconnect_time.swigValue(), 1)
             val params = SessionParams(settings)
             // The default (mmap) backend can report a piece as "have" while its blocks are still
             // being written. The posix backend writes synchronously, so a verified piece is on disk.
@@ -271,6 +277,25 @@ object TorrentEngine {
             pieces?.forEachIndexed { k, p ->
                 h.piecePriority(p, priorityFor(st, fs, p))
                 if (k < 4 && !h.havePiece(p)) h.setPieceDeadline(p, k * 300)
+            }
+        }
+        if (pieces != null && pieces.any { !h.havePiece(it) }) findPeersIfNone(hash, h)
+    }
+
+    private val lastPeerKick = ConcurrentHashMap<String, Long>()
+
+    /** Pieces are wanted but nobody is connected: ask trackers and the DHT again (rate-limited). */
+    private fun findPeersIfNone(hash: String, h: TorrentHandle) {
+        val now = System.currentTimeMillis()
+        if (now - (lastPeerKick[hash] ?: 0L) < 15_000) return
+        lastPeerKick[hash] = now
+        thread(isDaemon = true, name = "peer-kick") {
+            Thread.sleep(3_000) // give reconnects to known peers a moment first
+            runCatching {
+                if (h.isValid && h.status().numPeers() == 0) {
+                    h.forceReannounce()
+                    h.forceDHTAnnounce()
+                }
             }
         }
     }
