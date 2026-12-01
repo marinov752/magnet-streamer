@@ -10,6 +10,15 @@ data class LibraryRef(val hash: String, val magnet: String, val name: String, va
 /** Where playback stopped in one file. */
 data class FilePosition(val fileIndex: Int, val positionMs: Long, val durationMs: Long, val time: Long)
 
+enum class BookStatus(val label: String) {
+    WANT("Want to read"),
+    LISTENING("Listening"),
+    FINISHED("Finished"),
+}
+
+/** A user-made list of books (ids are per library). Books are kept in the order added. */
+data class BookList(val id: String, val name: String, val books: List<Int>)
+
 object Prefs {
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("magnet_streamer", Context.MODE_PRIVATE)
 
@@ -54,7 +63,7 @@ object Prefs {
         saveLibraries(ctx, libraries(ctx).filter { it.hash != hash })
         val edit = prefs(ctx).edit()
         prefs(ctx).all.keys.filter { it.startsWith("p_${hash}_") }.forEach { edit.remove(it) }
-        edit.remove("offline_$hash").apply()
+        edit.remove("offline_$hash").remove("status_$hash").remove("lists_$hash").apply()
     }
 
     // ------------------------------------------------------------------ listening positions
@@ -90,6 +99,46 @@ object Prefs {
 
     fun saveOfflineFiles(ctx: Context, hash: String, files: Set<Int>) {
         prefs(ctx).edit().putString("offline_$hash", files.joinToString(",")).apply()
+    }
+
+    // ------------------------------------------------------------------ reading status + lists
+
+    fun statuses(ctx: Context, hash: String): Map<Int, BookStatus> = try {
+        val o = JSONObject(prefs(ctx).getString("status_$hash", "{}") ?: "{}")
+        o.keys().asSequence().mapNotNull { k ->
+            val s = runCatching { BookStatus.valueOf(o.getString(k)) }.getOrNull() ?: return@mapNotNull null
+            k.toIntOrNull()?.let { it to s }
+        }.toMap()
+    } catch (_: Exception) {
+        emptyMap()
+    }
+
+    @Synchronized
+    fun setStatus(ctx: Context, hash: String, bookId: Int, status: BookStatus?) {
+        val all = statuses(ctx, hash).toMutableMap()
+        if (status == null) all.remove(bookId) else all[bookId] = status
+        val o = JSONObject()
+        all.forEach { (k, v) -> o.put(k.toString(), v.name) }
+        prefs(ctx).edit().putString("status_$hash", o.toString()).apply()
+    }
+
+    fun lists(ctx: Context, hash: String): List<BookList> = try {
+        val arr = JSONArray(prefs(ctx).getString("lists_$hash", "[]") ?: "[]")
+        (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            val books = o.optJSONArray("books") ?: JSONArray()
+            BookList(o.getString("id"), o.getString("name"), (0 until books.length()).map { books.getInt(it) })
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    fun saveLists(ctx: Context, hash: String, lists: List<BookList>) {
+        val arr = JSONArray()
+        lists.forEach { l ->
+            arr.put(JSONObject().put("id", l.id).put("name", l.name).put("books", JSONArray(l.books)))
+        }
+        prefs(ctx).edit().putString("lists_$hash", arr.toString()).apply()
     }
 
     // ------------------------------------------------------------------ settings

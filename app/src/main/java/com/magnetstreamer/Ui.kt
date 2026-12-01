@@ -47,6 +47,10 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.InputChip
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -192,6 +196,7 @@ fun AppRoot(vm: MainViewModel, player: Player?) {
                 if (book != null) BookScreen(vm, book, player, ui, nowBook)
                 else LaunchedEffect(Unit) { vm.back() }
             }
+            Screen.Settings -> SettingsScreen(vm)
             Screen.Player -> {
                 if (nowBook != null && player != null) PlayerScreen(vm, nowBook, player, ui)
                 else LaunchedEffect(Unit) { vm.back() }
@@ -206,8 +211,8 @@ fun AppRoot(vm: MainViewModel, player: Player?) {
 fun BookCover(vm: MainViewModel, book: Book, modifier: Modifier = Modifier, corner: Dp = 10.dp) {
     val context = LocalContext.current
     val hash = vm.hash ?: return
-    var image by remember(hash, book.id) { mutableStateOf(Covers.cached(hash, book.id)) }
-    LaunchedEffect(hash, book.id, vm.coversOnMobile) {
+    var image by remember(hash, book.id, vm.coverVersion) { mutableStateOf(Covers.cached(hash, book.id)) }
+    LaunchedEffect(hash, book.id, vm.coversOnMobile, vm.coverVersion) {
         if (image == null) image = Covers.load(context, hash, book)
     }
     val title = vm.titleOf(book)
@@ -436,25 +441,13 @@ fun LibraryScreen(vm: MainViewModel, player: Player?, ui: PlayerUi, nowBook: Boo
                         if (!searching) vm.query = ""
                     }) { Icon(if (searching) Icons.Default.Close else Icons.Default.Search, "Search") }
                     Box {
-                        IconButton(onClick = { menu = true; vm.refreshStorage() }) { Icon(Icons.Default.MoreVert, "Menu") }
+                        IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "Menu") }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Settings & storage") },
+                                onClick = { menu = false; vm.navigate(Screen.Settings) },
+                            )
                             DropdownMenuItem(text = { Text("Libraries") }, onClick = { menu = false; vm.showLibraries() })
-                            DropdownMenuItem(
-                                text = { Text((if (vm.coversOnMobile) "✓ " else "") + "Load covers on mobile data") },
-                                onClick = { vm.changeCoversOnMobile(!vm.coversOnMobile); menu = false },
-                            )
-                            DropdownMenuItem(
-                                text = {
-                                    Column {
-                                        Text("Clear streaming cache")
-                                        Text(
-                                            "${formatBytes(vm.storage.second)} · downloads (${formatBytes(vm.storage.first)}) are kept",
-                                            style = MaterialTheme.typography.bodySmall,
-                                        )
-                                    }
-                                },
-                                onClick = { menu = false; vm.clearCache() },
-                            )
                         }
                     }
                 },
@@ -474,25 +467,14 @@ fun LibraryScreen(vm: MainViewModel, player: Player?, ui: PlayerUi, nowBook: Boo
             modifier = Modifier.padding(padding).fillMaxSize(),
         ) {
             val continueBooks = vm.continueListening()
-            if (continueBooks.isNotEmpty() && vm.query.isBlank() && !vm.downloadedOnly && vm.category == null) {
+            if (continueBooks.isNotEmpty() && vm.query.isBlank() && vm.shelf == Shelf.All && vm.category == null) {
                 item(span = { GridItemSpan(maxLineSpan) }, key = "continue") {
                     ContinueListening(vm, continueBooks, player)
                 }
             }
             item(span = { GridItemSpan(maxLineSpan) }, key = "filters") {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(
-                            selected = !vm.downloadedOnly,
-                            onClick = { vm.downloadedOnly = false },
-                            label = { Text("All books · ${vm.books.size}") },
-                        )
-                        FilterChip(
-                            selected = vm.downloadedOnly,
-                            onClick = { vm.downloadedOnly = true },
-                            label = { Text("Downloaded · ${vm.books.count { vm.isOffline(it) }}") },
-                        )
-                    }
+                    ShelfChips(vm)
                     if (vm.categories.isNotEmpty()) {
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             item(key = "all-categories") {
@@ -519,8 +501,12 @@ fun LibraryScreen(vm: MainViewModel, player: Player?, ui: PlayerUi, nowBook: Boo
             if (visible.isEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }, key = "empty") {
                     Text(
-                        if (vm.downloadedOnly) "No downloaded books yet. Open a book and tap Download."
-                        else "No books match.",
+                        when (vm.shelf) {
+                            Shelf.Downloaded -> "No downloaded books yet. Open a book and tap Download."
+                            is Shelf.Status -> "No books here yet. Set a book's status on its page."
+                            is Shelf.Custom -> "This list is empty. Add books from their page."
+                            Shelf.All -> "No books match."
+                        },
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(24.dp),
                     )
@@ -528,6 +514,76 @@ fun LibraryScreen(vm: MainViewModel, player: Player?, ui: PlayerUi, nowBook: Boo
             }
         }
     }
+}
+
+/** All · Listening · Want to read · Finished · Downloaded · user lists · + New list */
+@Composable
+private fun ShelfChips(vm: MainViewModel) {
+    var newList by remember { mutableStateOf(false) }
+    var editList by remember { mutableStateOf<BookList?>(null) }
+    val shelves = buildList {
+        add(Shelf.All to "All")
+        BookStatus.entries.forEach { add(Shelf.Status(it) to it.label) }
+        add(Shelf.Downloaded to "Downloaded")
+        vm.lists.forEach { add(Shelf.Custom(it.id) to it.name) }
+    }
+    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        items(shelves, key = { it.first.toString() }) { (shelf, label) ->
+            FilterChip(
+                selected = vm.shelf == shelf,
+                onClick = { vm.shelf = if (vm.shelf == shelf) Shelf.All else shelf },
+                label = { Text("$label · ${vm.countIn(shelf)}") },
+            )
+        }
+        item(key = "new-list") {
+            AssistChip(onClick = { newList = true }, label = { Text("+ New list") })
+        }
+    }
+    val selectedList = (vm.shelf as? Shelf.Custom)?.let { c -> vm.lists.firstOrNull { it.id == c.listId } }
+    if (selectedList != null) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                selectedList.name,
+                style = MaterialTheme.typography.titleSmall,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            TextButton(onClick = { editList = selectedList }) { Text("Rename") }
+            TextButton(onClick = { vm.deleteList(selectedList.id) }) { Text("Delete list") }
+        }
+    }
+    if (newList) {
+        NameDialog(title = "New list", initial = "", confirm = "Create", onDismiss = { newList = false }) { name ->
+            vm.createList(name)?.let { vm.shelf = Shelf.Custom(it.id) }
+            newList = false
+        }
+    }
+    editList?.let { list ->
+        NameDialog(title = "Rename list", initial = list.name, confirm = "Save", onDismiss = { editList = null }) { name ->
+            vm.renameList(list.id, name)
+            editList = null
+        }
+    }
+}
+
+@Composable
+private fun NameDialog(title: String, initial: String, confirm: String, onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
+    var name by remember { mutableStateOf(initial) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = { Text("List name") },
+                singleLine = true,
+            )
+        },
+        confirmButton = { TextButton(onClick = { onConfirm(name) }, enabled = name.isNotBlank()) { Text(confirm) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
 
 private fun libraryStatus(vm: MainViewModel): String {
@@ -580,7 +636,23 @@ private fun BookTile(vm: MainViewModel, book: Book, onClick: () -> Unit) {
                     }
                 }
             }
-            if (listened > 0f) {
+            when (vm.statusOf(book)) {
+                BookStatus.FINISHED -> Text(
+                    "✓ Finished",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    modifier = Modifier.align(Alignment.BottomStart).padding(6.dp)
+                        .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+                BookStatus.WANT -> Box(
+                    Modifier.align(Alignment.TopStart).padding(6.dp).size(24.dp)
+                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.85f), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) { Icon(AppIcons.Bookmark, "Want to read", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp)) }
+                else -> {}
+            }
+            if (listened > 0f && vm.statusOf(book) != BookStatus.FINISHED) {
                 LinearProgressIndicator(
                     progress = { listened },
                     modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(3.dp),
@@ -758,6 +830,7 @@ fun BookScreen(vm: MainViewModel, book: Book, player: Player?, ui: PlayerUi, now
                         modifier = Modifier.padding(horizontal = 24.dp),
                     )
                 }
+                BookStatusAndLists(vm, book)
                 if (offline && downloaded < 0.999f) {
                     Text(
                         "Downloading for offline listening… tap again to cancel.",
@@ -805,6 +878,71 @@ private fun chapterLength(chapters: List<Chapter>, i: Int, totalMs: Long): Strin
     val end = chapters.getOrNull(i + 1)?.startMs ?: totalMs
     val length = end - chapters[i].startMs
     return if (length > 0) formatDuration(length) else ""
+}
+
+/** Want to read / Listening / Finished, and the user's lists this book is on. */
+@Composable
+private fun BookStatusAndLists(vm: MainViewModel, book: Book) {
+    var addToList by remember { mutableStateOf(false) }
+    val status = vm.statusOf(book)
+    Column(Modifier.padding(horizontal = 24.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            BookStatus.entries.forEach { s ->
+                FilterChip(
+                    selected = status == s,
+                    onClick = { vm.setStatus(book, if (status == s) null else s) },
+                    label = { Text(s.label, maxLines = 1) },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 8.dp)) {
+            items(vm.listsWith(book), key = { it.id }) { list ->
+                InputChip(
+                    selected = true,
+                    onClick = { vm.shelf = Shelf.Custom(list.id); vm.back() },
+                    label = { Text(list.name) },
+                )
+            }
+            item(key = "add") {
+                AssistChip(onClick = { addToList = true }, label = { Text("+ Add to list") })
+            }
+        }
+    }
+    if (addToList) {
+        var newName by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { addToList = false },
+            title = { Text("Lists") },
+            text = {
+                Column {
+                    vm.lists.forEach { list ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth().clickable { vm.toggleInList(list.id, book) },
+                        ) {
+                            Checkbox(checked = book.id in list.books, onCheckedChange = { vm.toggleInList(list.id, book) })
+                            Text(list.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp)) {
+                        OutlinedTextField(
+                            value = newName,
+                            onValueChange = { newName = it },
+                            label = { Text("New list") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = { vm.createList(newName, book); newName = "" },
+                            enabled = newName.isNotBlank(),
+                        ) { Text("Create") }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { addToList = false }) { Text("Done") } },
+        )
+    }
 }
 
 private fun durationText(ms: Long): String {
@@ -1040,4 +1178,87 @@ fun PlayerScreen(vm: MainViewModel, book: Book, player: Player, ui: PlayerUi) {
             }
         }
     }
+}
+
+// ====================================================================== settings & storage
+
+@Composable
+fun SettingsScreen(vm: MainViewModel) {
+    LaunchedEffect(Unit) { vm.refreshStorage() }
+    var confirm by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+    val st = vm.storage
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Settings & storage") },
+                navigationIcon = { IconButton(onClick = { vm.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
+            )
+        },
+    ) { padding ->
+        LazyColumn(Modifier.padding(padding).fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+            item { SectionTitle("Storage · ${vm.libraryName}") }
+            item {
+                StorageRow(
+                    title = "Downloaded books",
+                    detail = "${formatBytes(st.downloads)} · ${vm.countIn(Shelf.Downloaded)} books kept for offline listening",
+                    action = "Remove all",
+                    enabled = vm.offline.isNotEmpty(),
+                ) { confirm = "Remove all downloaded books? They can still be streamed." to { vm.removeAllDownloads() } }
+            }
+            item {
+                StorageRow(
+                    title = "Stream cache",
+                    detail = "${formatBytes(st.streamCache)} · audio fetched while listening (cleared automatically above 1 GB)",
+                    action = "Clear",
+                    enabled = st.streamCache > 0,
+                ) { confirm = "Clear the stream cache? Downloaded books and covers are kept." to { vm.clearCache() } }
+            }
+            item {
+                StorageRow(
+                    title = "Covers",
+                    detail = "${formatBytes(st.covers)} · ${st.coverCount} saved covers",
+                    action = "Clear",
+                    enabled = st.coverCount > 0,
+                ) { confirm = "Clear saved covers? They are downloaded again as you browse." to { vm.clearCovers() } }
+            }
+            item { SectionTitle("Covers") }
+            item {
+                ListItem(
+                    headlineContent = { Text("Load covers on mobile data") },
+                    supportingContent = {
+                        Text("Each cover downloads a whole torrent piece (up to several MB). Off: covers load on Wi-Fi only.")
+                    },
+                    trailingContent = { Switch(checked = vm.coversOnMobile, onCheckedChange = { vm.changeCoversOnMobile(it) }) },
+                    modifier = Modifier.clickable { vm.changeCoversOnMobile(!vm.coversOnMobile) },
+                )
+            }
+            item { SectionTitle("Library") }
+            item {
+                ListItem(
+                    headlineContent = { Text("Switch or add a library") },
+                    supportingContent = { Text("Open another magnet link") },
+                    modifier = Modifier.clickable { vm.showLibraries() },
+                )
+            }
+        }
+    }
+
+    confirm?.let { (text, action) ->
+        AlertDialog(
+            onDismissRequest = { confirm = null },
+            text = { Text(text) },
+            confirmButton = { TextButton(onClick = { action(); confirm = null }) { Text("OK") } },
+            dismissButton = { TextButton(onClick = { confirm = null }) { Text("Cancel") } },
+        )
+    }
+}
+
+@Composable
+private fun StorageRow(title: String, detail: String, action: String, enabled: Boolean, onAction: () -> Unit) {
+    ListItem(
+        headlineContent = { Text(title) },
+        supportingContent = { Text(detail) },
+        trailingContent = { OutlinedButton(onClick = onAction, enabled = enabled) { Text(action) } },
+    )
 }

@@ -83,6 +83,9 @@ class PlaybackService : MediaSessionService() {
         player.addListener(object : Player.Listener {
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) = savePosition()
             override fun onIsPlayingChanged(isPlaying: Boolean) = savePosition()
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_ENDED) markFinished()
+            }
         })
 
         val openApp = PendingIntent.getActivity(
@@ -144,7 +147,18 @@ class PlaybackService : MediaSessionService() {
         if (player.isPlaying) Log.i("MagnetStreamer", "playing file=$index position=$position")
     }
 
+    /** Played to the very end: put the book on the Finished shelf. */
+    private fun markFinished() {
+        val player = mediaSession?.player ?: return
+        val item = player.currentMediaItem ?: return
+        val (hash, _) = parseMediaId(item.mediaId) ?: return
+        val bookId = item.mediaMetadata.extras?.getInt(EXTRA_BOOK_ID, -1) ?: -1
+        if (bookId >= 0) Prefs.setStatus(this, hash, bookId, BookStatus.FINISHED)
+    }
+
     companion object {
+        const val EXTRA_BOOK_ID = "bookId"
+
         fun mediaId(hash: String, fileIndex: Int) = "$hash/$fileIndex"
 
         fun parseMediaId(id: String?): Pair<String, Int>? {

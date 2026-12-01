@@ -32,6 +32,20 @@ object Covers {
 
     fun cached(hash: String, bookId: Int): ImageBitmap? = memory.get(key(hash, bookId))
 
+    private fun dir(ctx: Context, hash: String) = File(ctx.filesDir, "covers/$hash")
+
+    /** (bytes, count) of saved covers for a library. */
+    fun usage(ctx: Context, hash: String): Pair<Long, Int> {
+        val files = dir(ctx, hash).listFiles().orEmpty()
+        return files.sumOf { it.length() } to files.size
+    }
+
+    /** Deletes saved covers; they are downloaded again when shown. */
+    fun clear(ctx: Context, hash: String) {
+        dir(ctx, hash).deleteRecursively()
+        memory.evictAll()
+    }
+
     /** Raw (downscaled) JPEG for the notification / lock screen, if already cached on disk. */
     fun jpegBytes(ctx: Context, hash: String, bookId: Int): ByteArray? =
         file(ctx, hash, bookId).takeIf { it.exists() }?.readBytes()

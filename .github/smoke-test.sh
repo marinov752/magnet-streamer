@@ -62,10 +62,15 @@ echo "1. Library grid"
 wait_for "Alpha Book" 120 > /dev/null || fail "library never showed its books"
 wait_for "Gamma Book" 10 > /dev/null || fail "folder book (Gamma) missing"
 wait_for "Test Author" 5 > /dev/null || fail "author from 'Author - Title' file name missing"
-# The emulator's network is metered (3G): allow covers on mobile data via the menu.
+# The emulator's network is metered (3G): allow covers on mobile data in Settings.
 tap "Menu"
+tap "Settings & storage"
+wait_for "Stream cache" 10 > /dev/null || fail "settings screen: no stream cache row"
+wait_for "Covers" 5 > /dev/null || fail "settings screen: no covers row"
 tap "Load covers on mobile data"
-sleep 10
+shot 0-settings
+adb shell input keyevent KEYCODE_BACK
+sleep 12
 shot 1-library
 check_errors "library"
 
@@ -82,6 +87,18 @@ echo "2. Book page with chapters read from the M4B"
 tap "Alpha Book"
 wait_for "Chapter One" 60 > /dev/null || fail "chapters never appeared"
 shot 2-book
+
+echo "2b. Status + a custom list"
+tap "Want to read"
+tap "+ Add to list"
+field=$(dump_ui | grep 'class="android.widget.EditText"' | head -1)
+[ -n "$field" ] || fail "no text field in the lists dialog"
+tap_node "$field"; sleep 1
+adb shell input text "Favorites"
+tap "Create"
+tap "Done"
+wait_for "Favorites" 5 > /dev/null || fail "book not shown on the new list"
+shot 2b-lists
 
 echo "3. Play"
 tap "Play"
@@ -104,6 +121,26 @@ adb shell input keyevent KEYCODE_BACK; sleep 2      # player -> book page
 tap "Download"
 wait_for "Downloaded" 90 > /dev/null || fail "download never completed"
 shot 4-downloaded
+
+echo "5b. Shelves"
+adb shell input keyevent KEYCODE_BACK; sleep 2      # book page -> library
+chip=$(wait_for "All ·" 10) || fail "shelf chips missing"
+set -- $(echo "$chip" | grep -o 'bounds="\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]"' | grep -o '[0-9]*')
+CHIP_Y=$(( ($2 + $4) / 2 ))
+tap "Listening ·"
+sleep 2
+dump_ui | grep -q 'Alpha Book' || fail "playing a book should put it on Listening"
+shot 5b-listening
+node=""
+for i in 1 2 3 4 5 6; do   # the shelf row scrolls sideways; swipe until the list chip shows
+  node=$(wait_for "Favorites ·" 2) && break
+  adb shell input swipe 280 $CHIP_Y 40 $CHIP_Y 300; sleep 1
+done
+[ -n "$node" ] || fail "Favorites shelf chip not found"
+tap_node "$node"; sleep 2
+dump_ui | grep -q 'Alpha Book' || fail "Favorites list should show Alpha Book"
+dump_ui | grep -q 'Gamma Book' && fail "Favorites list should not show Gamma Book"
+shot 5b-favorites
 
 echo "6. Background playback"
 adb shell input keyevent KEYCODE_HOME

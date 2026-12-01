@@ -24,7 +24,19 @@ sealed interface Screen {
     data object Library : Screen
     data class BookDetail(val bookId: Int) : Screen
     data object Player : Screen
+    data object Settings : Screen
 }
+
+/** What the library grid shows. */
+sealed interface Shelf {
+    data object All : Shelf
+    data object Downloaded : Shelf
+    data class Status(val status: BookStatus) : Shelf
+    data class Custom(val listId: String) : Shelf
+}
+
+/** Storage used by the open library, in bytes. */
+data class StorageUse(val downloads: Long = 0, val streamCache: Long = 0, val covers: Long = 0, val coverCount: Int = 0)
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -68,10 +80,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var positions by mutableStateOf<List<FilePosition>>(emptyList())
         private set
-    var storage by mutableStateOf(0L to 0L)
+    var storage by mutableStateOf(StorageUse())
         private set
     var query by mutableStateOf("")
-    var downloadedOnly by mutableStateOf(false)
+    var shelf by mutableStateOf<Shelf>(Shelf.All)
+    var statuses by mutableStateOf<Map<Int, BookStatus>>(emptyMap())
+        private set
+    var lists by mutableStateOf<List<BookList>>(emptyList())
+        private set
+
+    /** Bumped when covers are cleared so visible tiles reload them. */
+    var coverVersion by mutableStateOf(0)
+        private set
 
     /** Top-level folders of the library (e.g. genres) with their book counts. */
     var categories by mutableStateOf<List<Pair<String, Int>>>(emptyList())
@@ -110,6 +130,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 books = emptyList()
                 categories = emptyList()
                 category = null
+                shelf = Shelf.All
                 booksLoaded = false
                 bookByFile = emptyMap()
                 fileProgress = LongArray(0)
@@ -123,6 +144,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             Prefs.touchLibrary(ctx, h, magnet, libraryName)
             libraries = Prefs.libraries(ctx)
             offline = Prefs.offlineFiles(ctx, h)
+            lists = Prefs.lists(ctx, h)
             refreshPositions()
             stack = listOf(Screen.Library)
             poll(h)
@@ -197,23 +219,54 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun refreshStorage() {
         val h = hash ?: return
         viewModelScope.launch {
-            storage = withContext(Dispatchers.IO) { runCatching { TorrentEngine.storage(h) }.getOrDefault(0L to 0L) }
+            storage = withContext(Dispatchers.IO) {
+                val (downloads, cache) = runCatching { TorrentEngine.storage(h) }.getOrDefault(0L to 0L)
+                val (covers, coverCount) = Covers.usage(ctx, h)
+                StorageUse(downloads, cache, covers, coverCount)
+            }
+        }
+    }
+
+    fun clearCovers() {
+        val h = hash ?: return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { Covers.clear(ctx, h) }
+            coverVersion++
+            refreshStorage()
+            message = "Covers cleared. They load again as you browse."
+        }
+    }
+
+    /** Turns every downloaded book back into stream-only and frees the space. */
+    fun removeAllDownloads() {
+        val h = hash ?: return
+        val files = offline.toList()
+        offline = emptySet()
+        viewModelScope.launch {
+            message = "Removing downloads…"
+            withContext(Dispatchers.IO) {
+                runCatching { TorrentEngine.setOffline(h, files, false) }
+                runCatching { TorrentEngine.clearCache(h) }
+            }
+            refreshStorage()
+            message = "Downloads removed"
         }
     }
 
     fun clearCache() {
         val h = hash ?: return
         viewModelScope.launch {
-            message = "Clearing streamed data…"
+            message = "Clearing the stream cache…"
             withContext(Dispatchers.IO) { runCatching { TorrentEngine.clearCache(h) } }
             refreshStorage()
-            message = "Cache cleared. Downloaded books were kept."
+            message = "Stream cache cleared. Downloaded books and covers were kept."
         }
     }
 
     fun refreshPositions() {
         val h = hash ?: return
         positions = Prefs.positions(ctx, h)
+        statuses = Prefs.statuses(ctx, h) // the player marks books finished
     }
 
     fun onBackground() {
@@ -231,8 +284,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun visibleBooks(): List<Book> {
         val q = query.trim()
         val cat = category
+        val s = shelf
+        val listBooks = (s as? Shelf.Custom)?.let { c -> lists.firstOrNull { it.id == c.listId }?.books?.toSet() }
         return books.filter { b ->
-            (!downloadedOnly || isOffline(b)) &&
+            when (s) {
+                Shelf.All -> true
+                Shelf.Downloaded -> isOffline(b)
+                is Shelf.Status -> statuses[b.id] == s.status
+                is Shelf.Custom -> listBooks?.contains(b.id) == true
+            } &&
                 (cat == null || b.category == cat) &&
                 (q.isEmpty() || titleOf(b).contains(q, ignoreCase = true) ||
                     (authorOf(b)?.contains(q, ignoreCase = true) ?: false))
@@ -259,7 +319,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun continueListening(): List<Book> =
-        positions.mapNotNull { bookByFile[it.fileIndex] }.distinctBy { it.id }.take(12)
+        positions.mapNotNull { bookByFile[it.fileIndex] }.distinctBy { it.id }
+            .filter { statuses[it.id] != BookStatus.FINISHED }.take(12)
 
     fun toggleOffline(book: Book) {
         val h = hash ?: return
@@ -292,6 +353,64 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ------------------------------------------------------------------ status + lists
+
+    fun statusOf(book: Book): BookStatus? = statuses[book.id]
+
+    fun setStatus(book: Book, status: BookStatus?) {
+        val h = hash ?: return
+        Prefs.setStatus(ctx, h, book.id, status)
+        statuses = Prefs.statuses(ctx, h)
+    }
+
+    fun countIn(s: Shelf): Int = when (s) {
+        Shelf.All -> books.size
+        Shelf.Downloaded -> books.count { isOffline(it) }
+        is Shelf.Status -> statuses.count { it.value == s.status }
+        is Shelf.Custom -> lists.firstOrNull { it.id == s.listId }?.books?.size ?: 0
+    }
+
+    private fun saveLists(new: List<BookList>) {
+        val h = hash ?: return
+        lists = new
+        Prefs.saveLists(ctx, h, new)
+    }
+
+    fun createList(name: String, withBook: Book? = null): BookList? {
+        val clean = name.trim()
+        if (clean.isEmpty()) return null
+        lists.firstOrNull { it.name.equals(clean, ignoreCase = true) }?.let { existing ->
+            if (withBook != null && withBook.id !in existing.books) toggleInList(existing.id, withBook)
+            return existing
+        }
+        val list = BookList(java.util.UUID.randomUUID().toString(), clean, listOfNotNull(withBook?.id))
+        saveLists(lists + list)
+        return list
+    }
+
+    fun renameList(id: String, name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        saveLists(lists.map { if (it.id == id) it.copy(name = clean) else it })
+    }
+
+    fun deleteList(id: String) {
+        if ((shelf as? Shelf.Custom)?.listId == id) shelf = Shelf.All
+        saveLists(lists.filter { it.id != id })
+    }
+
+    fun toggleInList(id: String, book: Book) {
+        saveLists(lists.map { l ->
+            when {
+                l.id != id -> l
+                book.id in l.books -> l.copy(books = l.books - book.id)
+                else -> l.copy(books = l.books + book.id)
+            }
+        })
+    }
+
+    fun listsWith(book: Book): List<BookList> = lists.filter { book.id in it.books }
+
     // ------------------------------------------------------------------ playback
 
     /** Starts a book; by default where it was left off. */
@@ -309,6 +428,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             resume.positionMs > resume.durationMs - 5_000 && startFile == book.files.last().index
         ) startPos = 0L
 
+        // Playing a book puts it on the Listening shelf (unless it is finished and only resumed).
+        if (statuses[book.id] != BookStatus.LISTENING &&
+            (statuses[book.id] != BookStatus.FINISHED || positionMs == null)
+        ) setStatus(book, BookStatus.LISTENING)
         val artwork = Covers.jpegBytes(ctx, h, book.id)
         val title = titleOf(book)
         val items = book.files.map { f ->
@@ -317,6 +440,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 .setTitle(if (book.files.size > 1) f.name.substringBeforeLast('.') else title)
                 .setAlbumTitle(title)
                 .setArtist(authorOf(book))
+                // Lets the player mark the book finished when it reaches the end.
+                .setExtras(android.os.Bundle().apply { putInt(PlaybackService.EXTRA_BOOK_ID, book.id) })
             if (artwork != null) md.setArtworkData(artwork, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
             MediaItem.Builder()
                 .setMediaId(PlaybackService.mediaId(h, f.index))

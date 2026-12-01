@@ -13,6 +13,7 @@ import org.libtorrent4j.SessionManager
 import org.libtorrent4j.SessionParams
 import org.libtorrent4j.SettingsPack
 import org.libtorrent4j.Sha1Hash
+import org.libtorrent4j.TcpEndpoint
 import org.libtorrent4j.TorrentFlags
 import org.libtorrent4j.TorrentHandle
 import org.libtorrent4j.TorrentInfo
@@ -167,10 +168,12 @@ object TorrentEngine {
             session.start(params)
             ready.countDown()
 
-            thread(isDaemon = true, name = "resume-saver") {
+            thread(isDaemon = true, name = "engine-tick") {
+                var n = 0
                 while (true) {
-                    Thread.sleep(120_000)
-                    runCatching { saveAll(onlyIfNeeded = true) }
+                    Thread.sleep(20_000)
+                    runCatching { rememberConnectedPeers() }
+                    if (++n % 6 == 0) runCatching { saveAll(onlyIfNeeded = true) }
                 }
             }
         }
@@ -205,6 +208,7 @@ object TorrentEngine {
         }
         val parsed = AddTorrentParams.parseMagnetUri(withTrackers)
         val hash = hexOf(parsed.infoHashes)
+        rememberPeers(hash, parsed.peers().map { it.address().toString() to it.port() })
         val st = state(hash)
         st.magnet = magnet
         if (find(hash) != null) return hash
@@ -298,39 +302,63 @@ object TorrentEngine {
 
     private val lastPeerKick = ConcurrentHashMap<String, Long>()
 
-    /** Pieces are wanted but nobody is connected: ask trackers and the DHT again (rate-limited). */
+    /** Peers we have been connected to, per torrent ("host|port", most recent last). */
+    private val knownPeers = ConcurrentHashMap<String, LinkedHashSet<String>>()
+
+    private fun rememberPeers(hash: String, peers: List<Pair<String, Int>>) {
+        if (peers.isEmpty()) return
+        val set = knownPeers.getOrPut(hash) { LinkedHashSet() }
+        synchronized(set) {
+            for ((host, port) in peers) {
+                val key = "$host|$port"
+                set.remove(key)
+                set.add(key)
+            }
+            while (set.size > 200) set.remove(set.first())
+        }
+    }
+
+    private fun rememberConnectedPeers() {
+        for (th in session.swig().get_torrents()) {
+            if (!th.is_valid()) continue
+            val h = TorrentHandle(th)
+            val ti = h.torrentFile() ?: continue
+            val peers = h.peerInfo().mapNotNull { parseEndpoint(it.ip()) }
+            rememberPeers(hexOf(ti.infoHashes()), peers)
+        }
+    }
+
+    /** "tcp://1.2.3.4:6881" or "tcp://[::1]:6881" -> (host, port) */
+    private fun parseEndpoint(s: String): Pair<String, Int>? {
+        val rest = s.removePrefix("tcp://").removePrefix("utp://")
+        val port = rest.substringAfterLast(':').toIntOrNull() ?: return null
+        val host = rest.substringBeforeLast(':').removePrefix("[").removeSuffix("]")
+        return if (host.isEmpty()) null else host to port
+    }
+
+    /**
+     * Pieces are wanted but (almost) nobody is connected. Seeds drop us while nothing is wanted,
+     * and libtorrent then doesn't redial peers it already knows (its candidate count is stale
+     * until a new peer is added). So reconnect to known peers directly, and ask trackers and
+     * the DHT for fresh ones.
+     */
     private fun findPeersIfNone(hash: String, h: TorrentHandle) {
         val now = System.currentTimeMillis()
-        if (now - (lastPeerKick[hash] ?: 0L) < 15_000) return
+        if (now - (lastPeerKick[hash] ?: 0L) < 10_000) return
         lastPeerKick[hash] = now
         thread(isDaemon = true, name = "peer-kick") {
-            Thread.sleep(3_000) // give reconnects to known peers a moment first
             runCatching {
-                if (h.isValid && h.status().numPeers() == 0) {
-                    h.forceReannounce()
-                    h.forceDHTAnnounce()
+                if (!h.isValid || h.status().numPeers() >= 3) return@runCatching
+                val peers = knownPeers[hash]?.let { synchronized(it) { it.toList() } }.orEmpty()
+                for (key in peers.takeLast(50)) {
+                    val host = key.substringBefore('|')
+                    val port = key.substringAfter('|').toIntOrNull() ?: continue
+                    runCatching { h.swig().connect_peer(TcpEndpoint(host, port).swig()) }
                 }
+                h.forceReannounce()
+                h.forceDHTAnnounce()
             }
         }
-    }
-
-    /** Gives [fileIndex] a non-zero file priority so its data is written to the real file. */
-    private fun ensureWanted(h: TorrentHandle, st: TState, fs: FileStorage, fileIndex: Int) {
-        if (!st.wantedFiles.add(fileIndex)) return
-        h.filePriority(fileIndex, Priority.DEFAULT)
-        if (fs.fileSize(fileIndex) == 0L) return
-        // A file priority sets all its pieces; keep only what is actually needed.
-        for (p in fs.pieceIndexAtFile(fileIndex)..fs.lastPieceIndexAtFile(fileIndex)) {
-            h.piecePriority(p, priorityFor(st, fs, p))
-        }
-    }
-
-    private fun priorityFor(st: TState, fs: FileStorage, piece: Int): Priority {
-        if (st.windows.values.any { piece in it.pieces }) return Priority.TOP_PRIORITY
-        for (f in fs.fileIndexAtPiece(piece)..fs.lastFileIndexAtPiece(piece)) {
-            if (f in st.offline) return Priority.DEFAULT
-        }
-        return Priority.IGNORE
     }
 
     fun isOffline(hash: String, fileIndex: Int) = state(hash).offline.contains(fileIndex)
@@ -354,6 +382,7 @@ object TorrentEngine {
                 }
             }
         }
+        if (on) findPeersIfNone(hash, h)
         h.saveResumeData(TorrentHandle.SAVE_INFO_DICT)
     }
 
