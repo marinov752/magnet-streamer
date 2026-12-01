@@ -474,23 +474,43 @@ fun LibraryScreen(vm: MainViewModel, player: Player?, ui: PlayerUi, nowBook: Boo
             modifier = Modifier.padding(padding).fillMaxSize(),
         ) {
             val continueBooks = vm.continueListening()
-            if (continueBooks.isNotEmpty() && vm.query.isBlank() && !vm.downloadedOnly) {
+            if (continueBooks.isNotEmpty() && vm.query.isBlank() && !vm.downloadedOnly && vm.category == null) {
                 item(span = { GridItemSpan(maxLineSpan) }, key = "continue") {
                     ContinueListening(vm, continueBooks, player)
                 }
             }
             item(span = { GridItemSpan(maxLineSpan) }, key = "filters") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = !vm.downloadedOnly,
-                        onClick = { vm.downloadedOnly = false },
-                        label = { Text("All books · ${vm.books.size}") },
-                    )
-                    FilterChip(
-                        selected = vm.downloadedOnly,
-                        onClick = { vm.downloadedOnly = true },
-                        label = { Text("Downloaded · ${vm.books.count { vm.isOffline(it) }}") },
-                    )
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = !vm.downloadedOnly,
+                            onClick = { vm.downloadedOnly = false },
+                            label = { Text("All books · ${vm.books.size}") },
+                        )
+                        FilterChip(
+                            selected = vm.downloadedOnly,
+                            onClick = { vm.downloadedOnly = true },
+                            label = { Text("Downloaded · ${vm.books.count { vm.isOffline(it) }}") },
+                        )
+                    }
+                    if (vm.categories.isNotEmpty()) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            item(key = "all-categories") {
+                                FilterChip(
+                                    selected = vm.category == null,
+                                    onClick = { vm.category = null },
+                                    label = { Text("All categories") },
+                                )
+                            }
+                            items(vm.categories, key = { it.first }) { (name, count) ->
+                                FilterChip(
+                                    selected = vm.category == name,
+                                    onClick = { vm.category = if (vm.category == name) null else name },
+                                    label = { Text("$name · $count") },
+                                )
+                            }
+                        }
+                    }
                 }
             }
             items(visible, key = { it.id }) { book ->
@@ -653,6 +673,17 @@ fun BookScreen(vm: MainViewModel, book: Book, player: Player?, ui: PlayerUi, now
                 Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     BookCover(vm, book, Modifier.widthIn(max = 260.dp).fillMaxWidth(0.7f).aspectRatio(1f), corner = 14.dp)
                     Spacer(Modifier.height(20.dp))
+                    book.category?.let {
+                        Text(
+                            it.uppercase(),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(bottom = 4.dp).clickable {
+                                vm.category = it
+                                vm.back()
+                            },
+                        )
+                    }
                     Text(vm.titleOf(book), style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
                     vm.authorOf(book)?.let {
                         Text(it, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary, textAlign = TextAlign.Center)
@@ -752,7 +783,7 @@ fun BookScreen(vm: MainViewModel, book: Book, player: Player?, ui: PlayerUi, now
                     item { SectionTitle("Chapters") }
                     val currentChapter = if (playingThis) chapters.indexOfLast { it.startMs <= ui.positionMs + 500 } else -1
                     itemsIndexed(chapters) { i, c ->
-                        ChapterRow(i + 1, c.title, formatDuration(c.startMs), i == currentChapter) {
+                        ChapterRow(i + 1, c.title, chapterLength(chapters, i, meta?.durationMs ?: 0L), i == currentChapter) {
                             vm.play(player, book, fileIndex = book.files.first().index, positionMs = c.startMs)
                         }
                     }
@@ -767,6 +798,13 @@ fun BookScreen(vm: MainViewModel, book: Book, player: Player?, ui: PlayerUi, now
             }
         }
     }
+}
+
+/** How long chapter [i] lasts (until the next chapter, or the end of the book). */
+private fun chapterLength(chapters: List<Chapter>, i: Int, totalMs: Long): String {
+    val end = chapters.getOrNull(i + 1)?.startMs ?: totalMs
+    val length = end - chapters[i].startMs
+    return if (length > 0) formatDuration(length) else ""
 }
 
 private fun durationText(ms: Long): String {
@@ -984,7 +1022,7 @@ fun PlayerScreen(vm: MainViewModel, book: Book, player: Player, ui: PlayerUi) {
             LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(bottom = 24.dp)) {
                 if (chapters.size > 1) {
                     itemsIndexed(chapters) { i, c ->
-                        ChapterRow(i + 1, c.title, formatDuration(c.startMs), i == pos.index) {
+                        ChapterRow(i + 1, c.title, chapterLength(chapters, i, vm.meta[book.id]?.durationMs?.takeIf { it > 0 } ?: ui.durationMs), i == pos.index) {
                             player.seekTo(c.startMs)
                             player.play()
                             showChapters = false

@@ -23,7 +23,8 @@ import java.io.File
 object Covers {
     private const val MAX_SIDE = 480
     private val memory = LruCache<String, ImageBitmap>(120)
-    private val fetching = Semaphore(2)
+    // Each cover costs a whole torrent piece; fetch several at once so a screenful fills quickly.
+    private val fetching = Semaphore(6)
 
     private fun key(hash: String, bookId: Int) = "$hash-$bookId"
     private fun file(ctx: Context, hash: String, bookId: Int) =
@@ -50,12 +51,11 @@ object Covers {
             if (f.exists()) return@withContext decode(f.readBytes())?.also { memory.put(k, it) }
             if (!mayDownload(ctx)) return@withContext null
             val job = coroutineContext[Job]
-            val bytes = fetching.withPermit {
+            val small = fetching.withPermit {
                 if (f.exists()) return@withPermit f.readBytes()
                 fetch(hash, book) { job?.isActive != true }
             } ?: return@withContext null
-            val small = shrink(bytes) ?: return@withContext null
-            f.writeBytes(small)
+            if (!f.exists()) f.writeBytes(small)
             decode(small)?.also { memory.put(k, it) }
         }
     }
@@ -69,16 +69,23 @@ object Covers {
         decode(small)?.let { memory.put(key(hash, bookId), it) }
     }
 
+    /** Downloads the cover and returns it as a small JPEG (null if none / not decodable). */
     private fun fetch(hash: String, book: Book, cancelled: () -> Boolean): ByteArray? = runCatching {
         val image = book.cover
         if (image != null && image.size in 1..(8L * 1024 * 1024)) {
-            TorrentEngine.readBytes(hash, image.index, 0, image.size.toInt(), cancelled)
+            // Fast path: use the image as soon as its own bytes arrive.
+            TorrentEngine.readSmallFileEarly(hash, image.index, cancelled)?.let { early ->
+                shrink(early)?.let { return@runCatching it }
+            }
+            if (cancelled()) return@runCatching null
+            // Fallback: wait for the hash-verified pieces.
+            shrink(TorrentEngine.readBytes(hash, image.index, 0, image.size.toInt(), cancelled))
         } else {
             // No image file: use the cover embedded in an M4B/M4A (requires its moov box).
             val audio = book.files.first()
             if (Media.ext(audio.name) !in Media.mp4Family) return@runCatching null
             val source = ByteSource { pos, len -> TorrentEngine.readBytes(hash, audio.index, pos, len, cancelled) }
-            Mp4Chapters.readInfo(source, audio.size)?.cover
+            Mp4Chapters.readInfo(source, audio.size)?.cover?.let { shrink(it) }
         }
     }.getOrNull()
 

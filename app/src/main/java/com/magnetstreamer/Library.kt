@@ -14,6 +14,8 @@ data class Book(
     val title: String,
     val files: List<TorrentFile>,
     val cover: TorrentFile?, // image next to the audio, if the torrent has one
+    val author: String? = null, // from "Author - Title" file names or an author folder
+    val category: String? = null, // top-level folder, e.g. "Category/Author/Title/book.m4b"
 ) {
     val size: Long get() = files.sumOf { it.size }
     val fileIndices: List<Int> get() = files.map { it.index }
@@ -35,30 +37,71 @@ object Library {
     private fun base(name: String) = name.substringBeforeLast('.')
     private fun isImage(name: String) = Media.ext(name) in imageExt
 
-    /** Groups the torrent's audio files into books and pairs each with a cover image. */
+    /**
+     * Groups the torrent's audio files into books and pairs each with a cover image.
+     * Folders above a book are read as Category / Author / …, a common library layout.
+     */
     fun buildBooks(files: List<TorrentFile>): List<Book> {
         val audio = files.filter { Media.isAudio(it.name) }
         val imagesByDir = files.filter { isImage(it.name) }.groupBy { dir(it.path) }
-        val rootDir = files.map { dir(it.path) }.minByOrNull { it.length } ?: ""
+        // Multi-file torrents keep everything under one top folder (the torrent's name).
+        val firstSegments = files.map { it.path.substringBefore('/', "") }.toSet()
+        val rootDir = if (firstSegments.size == 1) firstSegments.first() else ""
         val books = ArrayList<Book>()
+
+        fun segments(d: String) = d.removePrefix(rootDir).split('/').filter { it.isNotEmpty() }
 
         for ((d, list) in audio.groupBy { dir(it.path) }) {
             val sorted = list.sortedWith(compareBy<TorrentFile, String>(NaturalOrder) { it.path })
             val images = imagesByDir[d].orEmpty()
             val eachFileIsABook = d == rootDir || sorted.size == 1 || sorted.size > 300 ||
                 sorted.all { Media.ext(it.name) == "m4b" }
+            val segs = segments(d)
 
             if (eachFileIsABook) {
+                val ownFolder = sorted.size == 1 && d != rootDir
+                // Folders above the book: the book's own folder doesn't count.
+                val parents = if (ownFolder) segs.dropLast(1) else segs
                 for (f in sorted) {
                     // A single book in its own folder is usually best named after the folder.
-                    val title = if (sorted.size == 1 && d != rootDir) d.substringAfterLast('/') else base(f.name)
-                    books += Book(f.index, title, listOf(f), coverFor(f, images, onlyBookInDir = sorted.size == 1))
+                    val folderTitle = if (ownFolder) segs.last() else null
+                    val (fileAuthor, fileTitle) = splitAuthorTitle(base(f.name), folderTitle)
+                    books += Book(
+                        id = f.index,
+                        title = folderTitle ?: fileTitle,
+                        files = listOf(f),
+                        cover = coverFor(f, images, onlyBookInDir = sorted.size == 1),
+                        author = fileAuthor ?: parents.getOrNull(1),
+                        category = parents.firstOrNull(),
+                    )
                 }
             } else {
-                books += Book(sorted.first().index, d.substringAfterLast('/'), sorted, folderCover(images))
+                val parents = segs.dropLast(1)
+                books += Book(
+                    id = sorted.first().index,
+                    title = segs.lastOrNull() ?: d,
+                    files = sorted,
+                    cover = folderCover(images),
+                    author = parents.getOrNull(1),
+                    category = parents.firstOrNull(),
+                )
             }
         }
         return books.sortedWith(compareBy<Book, String>(NaturalOrder) { it.title })
+    }
+
+    /**
+     * "Author - Title" file names: returns (author, title). When the book has its own folder,
+     * only trust the split if the part after " - " matches the folder name.
+     */
+    private fun splitAuthorTitle(name: String, folderTitle: String?): Pair<String?, String> {
+        val i = name.indexOf(" - ")
+        if (i <= 0) return null to name
+        val author = name.substring(0, i).trim()
+        val title = name.substring(i + 3).trim()
+        if (author.isEmpty() || title.isEmpty()) return null to name
+        if (folderTitle != null && !title.equals(folderTitle, ignoreCase = true)) return null to name
+        return author to title
     }
 
     private fun coverFor(f: TorrentFile, images: List<TorrentFile>, onlyBookInDir: Boolean): TorrentFile? {

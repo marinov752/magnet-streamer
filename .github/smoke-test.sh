@@ -61,9 +61,22 @@ adb shell am start -W -a android.intent.action.VIEW -d "'$MAGNET'" $PKG || fail 
 echo "1. Library grid"
 wait_for "Alpha Book" 120 > /dev/null || fail "library never showed its books"
 wait_for "Gamma Book" 10 > /dev/null || fail "folder book (Gamma) missing"
-sleep 8 # let covers load
+wait_for "Test Author" 5 > /dev/null || fail "author from 'Author - Title' file name missing"
+# The emulator's network is metered (3G): allow covers on mobile data via the menu.
+tap "Menu"
+tap "Load covers on mobile data"
+sleep 10
 shot 1-library
 check_errors "library"
+
+echo "1b. Categories from folders"
+tap "Kids"
+sleep 2
+dump_ui | grep -q 'Gamma Book' || fail "Kids category should show Gamma Book"
+dump_ui | grep -q 'Alpha Book' && fail "Kids category should not show Alpha Book"
+shot 1b-category
+tap "All categories"
+sleep 1
 
 echo "2. Book page with chapters read from the M4B"
 tap "Alpha Book"
@@ -104,7 +117,10 @@ adb shell am force-stop $PKG
 sleep 2
 adb logcat -c
 adb shell am start -W -n $PKG/.MainActivity || fail "relaunch"
-wait_for "Alpha Book" 20 > /dev/null || fail "library did not reopen from saved state"
+wait_for "Alpha Book" 20 > /dev/null || {
+  adb logcat -d -s MagnetStreamer | tail -20
+  fail "library did not reopen from saved state"
+}
 shot 5-reopened-offline
 tap "Alpha Book" # the "Continue listening" card plays directly; a grid tile opens the book page
 sleep 3

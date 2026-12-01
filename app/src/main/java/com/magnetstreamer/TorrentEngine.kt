@@ -2,9 +2,11 @@ package com.magnetstreamer
 
 import android.content.Context
 import android.system.Os
+import android.util.Log
 import org.libtorrent4j.AddTorrentParams
 import org.libtorrent4j.AlertListener
 import org.libtorrent4j.FileStorage
+import org.libtorrent4j.InfoHash
 import org.libtorrent4j.Priority
 import org.libtorrent4j.SessionHandle
 import org.libtorrent4j.SessionManager
@@ -79,6 +81,7 @@ object TorrentEngine {
         "https://tracker.tamersunion.org:443/announce",
     )
 
+    private const val TAG = "MagnetStreamer"
     private const val READ_AHEAD_BYTES = 24L * 1024 * 1024
     private const val CACHE_LIMIT_BYTES = 1024L * 1024 * 1024
 
@@ -139,7 +142,8 @@ object TorrentEngine {
                             is SaveResumeDataAlert -> writeResume(alert)
                             else -> {}
                         }
-                    } catch (_: Throwable) {
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "alert handling failed: ${alert.type()}", t)
                     }
                     synchronized(pieceSignal) { pieceSignal.notifyAll() }
                 }
@@ -174,6 +178,16 @@ object TorrentEngine {
 
     private fun awaitReady() = ready.await()
 
+    /**
+     * The id we use for a torrent: its v1 info-hash (what magnet links carry). For hybrid v1+v2
+     * torrents libtorrent's "best" hash is the truncated v2 hash, which would not match.
+     */
+    private fun hexOf(ih: InfoHash): String = if (ih.hasV1()) ih.v1.toHex() else ih.best.toHex()
+
+    /** libtorrent names the part file after the v1 or the (truncated) v2 hash; cover both. */
+    private fun partFiles(hash: String, ti: TorrentInfo?): List<File> =
+        listOfNotNull(hash, ti?.infoHashes()?.best?.toHex()).distinct().map { File(downloadDir, ".$it.parts") }
+
     private fun state(hash: String): TState = states.getOrPut(hash) {
         TState(hash).also { it.offline.addAll(Prefs.offlineFiles(app, hash)) }
     }
@@ -181,7 +195,7 @@ object TorrentEngine {
     // ------------------------------------------------------------------ adding torrents
 
     fun infoHash(magnet: String): String =
-        AddTorrentParams.parseMagnetUri(magnet).infoHashes.best.toHex()
+        hexOf(AddTorrentParams.parseMagnetUri(magnet).infoHashes)
 
     /** Adds the magnet (if not already added) and returns its info-hash as hex. */
     fun add(magnet: String): String {
@@ -190,7 +204,7 @@ object TorrentEngine {
             "&tr=" + URLEncoder.encode(it, "UTF-8")
         }
         val parsed = AddTorrentParams.parseMagnetUri(withTrackers)
-        val hash = parsed.infoHashes.best.toHex()
+        val hash = hexOf(parsed.infoHashes)
         val st = state(hash)
         st.magnet = magnet
         if (find(hash) != null) return hash
@@ -218,7 +232,7 @@ object TorrentEngine {
     /** Files become wanted per session; offline files are re-applied whenever a torrent loads. */
     private fun onTorrentReady(h: TorrentHandle) {
         val ti = h.torrentFile() ?: return
-        val st = state(h.infoHash().toHex())
+        val st = state(hexOf(ti.infoHashes()))
         synchronized(lock) {
             val fs = ti.files()
             for (f in st.offline) ensureWanted(h, st, fs, f)
@@ -432,29 +446,94 @@ object TorrentEngine {
         }
     }
 
+    /**
+     * Reads a small file (a cover image) as soon as all of its bytes are on disk, without
+     * waiting for the whole surrounding piece (8 MB in big libraries) to finish and be verified.
+     * Unarrived 16 KiB blocks are still zeros on disk, which never happens inside a real image.
+     * Returns null if cancelled; callers fall back to [readBytes] if the image doesn't decode.
+     */
+    fun readSmallFileEarly(hash: String, fileIndex: Int, cancelled: () -> Boolean): ByteArray? {
+        val h = find(hash) ?: return null
+        val ti = h.torrentFile() ?: return null
+        val fs = ti.files()
+        val size = fs.fileSize(fileIndex)
+        if (size <= 0 || size > 8L * 1024 * 1024) return null
+        val fileStart = fs.fileOffset(fileIndex)
+        val pieceLen = ti.pieceLength().toLong()
+        val pieces = (fileStart / pieceLen).toInt()..((fileStart + size - 1) / pieceLen).toInt()
+        val path = File(fs.filePath(fileIndex, h.savePath()))
+        val id = newWindowId()
+        setWindow(id, hash, h, ti, fileIndex, pieces)
+        try {
+            while (!cancelled() && h.isValid) {
+                readIfAllBlocksArrived(path, size, fileStart)?.let { return it }
+                synchronized(pieceSignal) { pieceSignal.wait(400) }
+            }
+            return null
+        } finally {
+            runCatching { setWindow(id, hash, h, ti, fileIndex, null) }
+        }
+    }
+
+    private const val BLOCK = 16 * 1024L
+
+    private fun readIfAllBlocksArrived(path: File, size: Long, fileStart: Long): ByteArray? {
+        if (!path.exists() || path.length() < size) return null
+        val data = try {
+            RandomAccessFile(path, "r").use { r -> ByteArray(size.toInt()).also { r.readFully(it) } }
+        } catch (_: IOException) {
+            return null
+        }
+        // Blocks are aligned to 16 KiB in torrent offsets (piece sizes are multiples of 16 KiB).
+        var blockStart = fileStart - fileStart % BLOCK
+        while (blockStart < fileStart + size) {
+            val from = (maxOf(blockStart, fileStart) - fileStart).toInt()
+            val to = (minOf(blockStart + BLOCK, fileStart + size) - fileStart).toInt()
+            var hasData = false
+            for (i in from until to) if (data[i] != 0.toByte()) { hasData = true; break }
+            if (!hasData) return null
+            blockStart += BLOCK
+        }
+        return data
+    }
+
     // ------------------------------------------------------------------ resume data + cache
 
     private fun resumeFile(hash: String) = File(resumeDir, "$hash.resume")
 
     private fun writeResume(alert: SaveResumeDataAlert) {
         val params = alert.params()
-        if (params.torrentInfo == null) return
-        val hash = params.infoHashes.best.toHex()
+        if (params.torrentInfo == null) {
+            Log.w(TAG, "resume data without metadata, not saved")
+            return
+        }
+        val hash = hexOf(params.infoHashes)
         val bytes = AddTorrentParams.writeResumeDataBuf(params)
         val tmp = File(resumeDir, "$hash.tmp")
         tmp.writeBytes(bytes)
         tmp.renameTo(resumeFile(hash))
+        Log.i(TAG, "saved state of $hash (${bytes.size} bytes)")
         resumeLatches.remove(hash)?.countDown()
     }
 
     private fun loadResume(hash: String): AddTorrentParams? {
         val f = resumeFile(hash)
-        if (!f.exists()) return null
+        if (!f.exists()) {
+            Log.i(TAG, "no saved state for $hash")
+            return null
+        }
         return try {
             val ec = error_code()
             val p = libtorrent.read_resume_data_ex(Vectors.bytes2byte_vector(f.readBytes()), ec)
-            if (ec.value() != 0) null else AddTorrentParams(p)
-        } catch (_: Throwable) {
+            if (ec.value() != 0) {
+                Log.w(TAG, "saved state of $hash unreadable: ${ec.message()}")
+                null
+            } else {
+                Log.i(TAG, "loaded saved state of $hash")
+                AddTorrentParams(p)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "saved state of $hash unreadable", t)
             null
         }
     }
@@ -493,7 +572,7 @@ object TorrentEngine {
         }
         p.set_have_pieces(have)
         p.set_unfinished_pieces(int_bitfield_map())
-        File(downloadDir, ".${st.hash}.parts").delete()
+        partFiles(st.hash, ti).forEach { it.delete() }
     }
 
     private fun allocated(f: File): Long =
@@ -501,7 +580,7 @@ object TorrentEngine {
 
     private fun cacheBytes(hash: String, ti: TorrentInfo, keep: Set<Int>): Long {
         val fs = ti.files()
-        var total = allocated(File(downloadDir, ".$hash.parts"))
+        var total = partFiles(hash, ti).sumOf { allocated(it) }
         for (f in 0 until fs.numFiles()) {
             if (f in keep) continue
             val file = File(fs.filePath(f, downloadDir.absolutePath))
@@ -545,10 +624,12 @@ object TorrentEngine {
 
     /** Removes a library: unloads it and deletes all its data. */
     fun removeLibrary(hash: String, name: String) {
-        find(hash)?.let { session.remove(it, SessionHandle.DELETE_FILES) }
+        val h = find(hash)
+        val parts = partFiles(hash, h?.torrentFile() ?: loadResume(hash)?.torrentInfo)
+        h?.let { session.remove(it, SessionHandle.DELETE_FILES) }
         Thread.sleep(500)
         resumeFile(hash).delete()
-        File(downloadDir, ".$hash.parts").delete()
+        parts.forEach { it.delete() }
         if (name.isNotBlank()) {
             val target = File(downloadDir, name)
             if (target.canonicalPath.startsWith(downloadDir.canonicalPath + File.separator)) target.deleteRecursively()

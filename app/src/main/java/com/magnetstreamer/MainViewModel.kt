@@ -72,6 +72,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var query by mutableStateOf("")
     var downloadedOnly by mutableStateOf(false)
+
+    /** Top-level folders of the library (e.g. genres) with their book counts. */
+    var categories by mutableStateOf<List<Pair<String, Int>>>(emptyList())
+        private set
+    var category by mutableStateOf<String?>(null)
     var message by mutableStateOf<String?>(null)
     var coversOnMobile by mutableStateOf(Prefs.coversOnMobileData(app))
         private set
@@ -103,6 +108,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (h != hash) {
                 pollJob?.cancel()
                 books = emptyList()
+                categories = emptyList()
+                category = null
                 booksLoaded = false
                 bookByFile = emptyMap()
                 fileProgress = LongArray(0)
@@ -152,6 +159,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (h != hash) return
         books = built
         bookByFile = built.flatMap { b -> b.files.map { it.index to b } }.toMap()
+        categories = built.mapNotNull { it.category }.groupingBy { it }.eachCount()
+            .toList().sortedWith(compareBy<Pair<String, Int>, String>(NaturalOrder) { it.first })
+        if (category != null && categories.none { it.first == category }) category = null
         booksLoaded = true
         libraryName = name
         Prefs.renameLibrary(ctx, h, name)
@@ -216,12 +226,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun bookOfFile(fileIndex: Int): Book? = bookByFile[fileIndex]
 
     fun titleOf(book: Book): String = meta[book.id]?.title ?: book.title
-    fun authorOf(book: Book): String? = meta[book.id]?.author
+    fun authorOf(book: Book): String? = meta[book.id]?.author ?: book.author
 
     fun visibleBooks(): List<Book> {
         val q = query.trim()
+        val cat = category
         return books.filter { b ->
             (!downloadedOnly || isOffline(b)) &&
+                (cat == null || b.category == cat) &&
                 (q.isEmpty() || titleOf(b).contains(q, ignoreCase = true) ||
                     (authorOf(b)?.contains(q, ignoreCase = true) ?: false))
         }

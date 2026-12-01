@@ -30,18 +30,16 @@ gen -movflags +faststart "$OUT/book_faststart.m4b"
 gen "$OUT/book.mp4"
 q -f lavfi -i sine=frequency=440:duration=5 -c:a aac -b:a 48k "$OUT/nochapters.m4a"
 
-# ---- emulator test library
+# ---- emulator test library: Category / Author / Title / "Author - Title.m4b" (+ cover.jpg)
 LIB="$OUT/TestLibrary"
-mkdir -p "$LIB/Gamma Book"
+A="$LIB/Fiction/Test Author/Alpha Book"; B="$LIB/Fiction/Beta Author/Beta Book"; G="$LIB/Kids/Gamma Book"
+mkdir -p "$A" "$B" "$G"
 chapters "$OUT/alpha.txt" 180000 "Alpha Book" "Intro=0" "Chapter One=60000" "Chapter Two=120000"
-q -f lavfi -i color=c=royalblue:s=600x600 -frames:v 1 "$LIB/Alpha Book.jpg"
-q -f lavfi -i "sine=frequency=330:duration=180" -i "$OUT/alpha.txt" \
-  -map 0:a -map_metadata 1 -map_chapters 1 -c:a aac -b:a 32k "$LIB/Alpha Book.m4b"
+q -f lavfi -i color=c=royalblue:s=600x600 -frames:v 1 "$A/cover.jpg"
+q -f lavfi -i "sine=frequency=330:duration=180" -i "$OUT/alpha.txt"   -map 0:a -map_metadata 1 -map_chapters 1 -c:a aac -b:a 32k "$A/Test Author - Alpha Book.m4b"
 q -f lavfi -i color=c=seagreen:s=400x400 -frames:v 1 "$OUT/beta.jpg"
-q -f lavfi -i "sine=frequency=550:duration=60" -i "$OUT/beta.jpg" -map 0:a -map 1:v \
-  -metadata title="Beta Book" -metadata artist="Beta Author" -c:a aac -b:a 32k -c:v copy \
-  -disposition:v:0 attached_pic "$LIB/Beta Book.m4b"
-q -f lavfi -i color=c=crimson:s=400x400 -frames:v 1 "$LIB/Gamma Book/cover.jpg"
-q -f lavfi -i "sine=frequency=440:duration=40" -c:a libmp3lame -b:a 32k "$LIB/Gamma Book/part01.mp3"
-q -f lavfi -i "sine=frequency=660:duration=40" -c:a libmp3lame -b:a 32k "$LIB/Gamma Book/part02.mp3"
+q -f lavfi -i "sine=frequency=550:duration=60" -i "$OUT/beta.jpg" -map 0:a -map 1:v   -metadata title="Beta Book" -metadata artist="Beta Author" -c:a aac -b:a 32k -c:v copy   -disposition:v:0 attached_pic "$B/Beta Author - Beta Book.m4b"
+q -f lavfi -i color=c=crimson:s=400x400 -frames:v 1 "$G/cover.jpg"
+q -f lavfi -i "sine=frequency=440:duration=40" -c:a libmp3lame -b:a 32k "$G/part01.mp3"
+q -f lavfi -i "sine=frequency=660:duration=40" -c:a libmp3lame -b:a 32k "$G/part02.mp3"
 ls -laR "$OUT"
