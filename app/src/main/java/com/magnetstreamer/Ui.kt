@@ -3,6 +3,8 @@
 package com.magnetstreamer
 
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
@@ -197,6 +199,9 @@ fun AppRoot(vm: MainViewModel, player: Player?) {
                 else LaunchedEffect(Unit) { vm.back() }
             }
             Screen.Settings -> SettingsScreen(vm)
+            Screen.Downloads -> DownloadsScreen(vm, player, ui, nowBook)
+            Screen.Stats -> StatsScreen(vm)
+            is Screen.Author -> AuthorScreen(vm, screen.name, player, ui, nowBook)
             Screen.Player -> {
                 if (nowBook != null && player != null) PlayerScreen(vm, nowBook, player, ui)
                 else LaunchedEffect(Unit) { vm.back() }
@@ -247,7 +252,7 @@ private fun initials(title: String): String =
     title.split(' ', '-', '_', '.').filter { it.isNotBlank() && it[0].isLetterOrDigit() }
         .take(2).joinToString("") { it.take(1).uppercase() }.ifEmpty { "♪" }
 
-private fun speedLabel(speed: Float) =
+internal fun speedLabel(speed: Float) =
     String.format(Locale.US, "%.2f", speed).trimEnd('0').trimEnd('.') + "×"
 
 @Composable
@@ -441,8 +446,22 @@ fun LibraryScreen(vm: MainViewModel, player: Player?, ui: PlayerUi, nowBook: Boo
                         if (!searching) vm.query = ""
                     }) { Icon(if (searching) Icons.Default.Close else Icons.Default.Search, "Search") }
                     Box {
+                        var sortMenu by remember { mutableStateOf(false) }
+                        IconButton(onClick = { sortMenu = true }) { Icon(AppIcons.Sort, "Sort") }
+                        DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
+                            SortMode.entries.forEach { mode ->
+                                DropdownMenuItem(
+                                    text = { Text((if (vm.sortMode == mode) "✓ " else "") + mode.label) },
+                                    onClick = { vm.changeSortMode(mode); sortMenu = false },
+                                )
+                            }
+                        }
+                    }
+                    Box {
                         IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "Menu") }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            DropdownMenuItem(text = { Text("Downloads") }, onClick = { menu = false; vm.navigate(Screen.Downloads) })
+                            DropdownMenuItem(text = { Text("Listening stats") }, onClick = { menu = false; vm.navigate(Screen.Stats) })
                             DropdownMenuItem(
                                 text = { Text("Settings & storage") },
                                 onClick = { menu = false; vm.navigate(Screen.Settings) },
@@ -616,7 +635,7 @@ private fun LoadingLibrary(vm: MainViewModel, modifier: Modifier) {
 }
 
 @Composable
-private fun BookTile(vm: MainViewModel, book: Book, onClick: () -> Unit) {
+internal fun BookTile(vm: MainViewModel, book: Book, onClick: () -> Unit) {
     val listened = vm.listened(book)
     val offline = vm.isOffline(book)
     Column(Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClick = onClick)) {
@@ -757,8 +776,14 @@ fun BookScreen(vm: MainViewModel, book: Book, player: Player?, ui: PlayerUi, now
                         )
                     }
                     Text(vm.titleOf(book), style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
-                    vm.authorOf(book)?.let {
-                        Text(it, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary, textAlign = TextAlign.Center)
+                    vm.authorOf(book)?.let { author ->
+                        Text(
+                            author,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.clickable { vm.navigate(Screen.Author(author)) },
+                        )
                     }
                     val facts = listOfNotNull(
                         meta?.durationMs?.takeIf { it > 0 }?.let { durationText(it) },
@@ -811,7 +836,14 @@ fun BookScreen(vm: MainViewModel, book: Book, player: Player?, ui: PlayerUi, now
                             offline -> {
                                 CircularProgressIndicator(progress = { downloaded }, modifier = Modifier.size(20.dp), strokeWidth = 2.5.dp)
                                 Spacer(Modifier.width(8.dp))
-                                Text("${(downloaded * 100).toInt()}%")
+                                Text(
+                                    "${(downloaded * 100).toInt()}%" + when {
+                                        vm.isPaused(book) -> " · paused"
+                                        !vm.downloadsAllowed -> " · Wi-Fi"
+                                        else -> ""
+                                    },
+                                    maxLines = 1,
+                                )
                             }
                             else -> {
                                 Icon(AppIcons.Download, null)
@@ -833,13 +865,19 @@ fun BookScreen(vm: MainViewModel, book: Book, player: Player?, ui: PlayerUi, now
                 BookStatusAndLists(vm, book)
                 if (offline && downloaded < 0.999f) {
                     Text(
-                        "Downloading for offline listening… tap again to cancel.",
+                        when {
+                            vm.isPaused(book) -> "Download paused. Resume it in Downloads."
+                            !vm.downloadsAllowed -> "Waiting for Wi-Fi to download (change this in Downloads)."
+                            else -> "Downloading for offline listening… tap again to cancel."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp),
                     )
                 }
             }
+
+            bookmarkItems(vm, book, player)
 
             val chapters = meta?.chapters.orEmpty()
             when {
@@ -874,7 +912,7 @@ fun BookScreen(vm: MainViewModel, book: Book, player: Player?, ui: PlayerUi, now
 }
 
 /** How long chapter [i] lasts (until the next chapter, or the end of the book). */
-private fun chapterLength(chapters: List<Chapter>, i: Int, totalMs: Long): String {
+internal fun chapterLength(chapters: List<Chapter>, i: Int, totalMs: Long): String {
     val end = chapters.getOrNull(i + 1)?.startMs ?: totalMs
     val length = end - chapters[i].startMs
     return if (length > 0) formatDuration(length) else ""
@@ -951,7 +989,7 @@ private fun durationText(ms: Long): String {
 }
 
 @Composable
-private fun SectionTitle(text: String) {
+internal fun SectionTitle(text: String) {
     Text(text, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp))
 }
 
@@ -1111,46 +1149,16 @@ fun PlayerScreen(vm: MainViewModel, book: Book, player: Player, ui: PlayerUi) {
             }
 
             Spacer(Modifier.height(12.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                Box {
-                    TextButton(onClick = { speedMenu = true }) {
-                        Icon(AppIcons.Speed, null, Modifier.size(20.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(speedLabel(ui.speed))
-                    }
-                    DropdownMenu(expanded = speedMenu, onDismissRequest = { speedMenu = false }) {
-                        listOf(0.75f, 1f, 1.1f, 1.25f, 1.5f, 1.75f, 2f, 2.5f).forEach { s ->
-                            DropdownMenuItem(
-                                text = { Text((if (s == ui.speed) "✓ " else "") + speedLabel(s)) },
-                                onClick = { player.setPlaybackSpeed(s); speedMenu = false },
-                            )
-                        }
-                    }
-                }
-                Box {
-                    val remaining = SleepTimer.remainingMs()
-                    TextButton(onClick = { sleepMenu = true }) {
-                        Icon(AppIcons.Timer, null, Modifier.size(20.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (remaining > 0) formatDuration(remaining) else "Sleep")
-                    }
-                    DropdownMenu(expanded = sleepMenu, onDismissRequest = { sleepMenu = false }) {
-                        listOf(0, 5, 10, 15, 30, 45, 60, 90).forEach { m ->
-                            DropdownMenuItem(
-                                text = { Text(if (m == 0) "Off" else "$m minutes") },
-                                onClick = { SleepTimer.set(m); sleepMenu = false },
-                            )
-                        }
-                    }
-                }
-                if (pos.count > 1) {
-                    TextButton(onClick = { showChapters = true }) {
-                        Icon(AppIcons.Chapters, null, Modifier.size(20.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (chapters.size > 1) "Chapters" else "Parts")
-                    }
-                }
-            }
+            PlayerActions(
+                vm = vm,
+                book = book,
+                player = player,
+                ui = ui,
+                segmentEndMs = pos.segmentEnd,
+                hasChapters = chapters.size > 1,
+                segments = pos.count,
+                onChapters = { showChapters = true },
+            )
             Spacer(Modifier.height(24.dp))
         }
     }
@@ -1209,7 +1217,7 @@ fun SettingsScreen(vm: MainViewModel) {
             item {
                 StorageRow(
                     title = "Stream cache",
-                    detail = "${formatBytes(st.streamCache)} · audio fetched while listening (cleared automatically above 1 GB)",
+                    detail = "${formatBytes(st.streamCache)} · audio fetched while listening (cleared automatically above ${cacheLimitLabel(vm.cacheLimitMb)})",
                     action = "Clear",
                     enabled = st.streamCache > 0,
                 ) { confirm = "Clear the stream cache? Downloaded books and covers are kept." to { vm.clearCache() } }
@@ -1222,6 +1230,58 @@ fun SettingsScreen(vm: MainViewModel) {
                     enabled = st.coverCount > 0,
                 ) { confirm = "Clear saved covers? They are downloaded again as you browse." to { vm.clearCovers() } }
             }
+            item {
+                var limitMenu by remember { mutableStateOf(false) }
+                Box {
+                    ListItem(
+                        headlineContent = { Text("Stream cache limit") },
+                        supportingContent = { Text("Above this, streamed audio is cleaned up when the app starts") },
+                        trailingContent = { Text(cacheLimitLabel(vm.cacheLimitMb), color = MaterialTheme.colorScheme.primary) },
+                        modifier = Modifier.clickable { limitMenu = true },
+                    )
+                    DropdownMenu(expanded = limitMenu, onDismissRequest = { limitMenu = false }) {
+                        listOf(500, 1024, 2048, 5120, 10240).forEach { mb ->
+                            DropdownMenuItem(
+                                text = { Text((if (vm.cacheLimitMb == mb) "✓ " else "") + cacheLimitLabel(mb)) },
+                                onClick = { vm.changeCacheLimit(mb); limitMenu = false },
+                            )
+                        }
+                    }
+                }
+            }
+            item { SectionTitle("Playback") }
+            item {
+                ListItem(
+                    headlineContent = { Text("Smart rewind") },
+                    supportingContent = { Text("After a pause, go back a little: 3 s after 10 s, up to 30 s after an hour") },
+                    trailingContent = { Switch(checked = vm.smartRewind, onCheckedChange = { vm.changeSmartRewind(it) }) },
+                    modifier = Modifier.clickable { vm.changeSmartRewind(!vm.smartRewind) },
+                )
+            }
+            item {
+                ListItem(
+                    headlineContent = { Text("Skip silence") },
+                    supportingContent = { Text("Shortens pauses in the narration") },
+                    trailingContent = { Switch(checked = vm.skipSilence, onCheckedChange = { vm.changeSkipSilence(it) }) },
+                    modifier = Modifier.clickable { vm.changeSkipSilence(!vm.skipSilence) },
+                )
+            }
+            item { SectionTitle("Downloads") }
+            item {
+                ListItem(
+                    headlineContent = { Text("Download on Wi-Fi only") },
+                    supportingContent = { Text("Downloads pause on mobile data and continue on Wi-Fi") },
+                    trailingContent = { Switch(checked = vm.wifiOnlyDownloads, onCheckedChange = { vm.changeWifiOnlyDownloads(it) }) },
+                    modifier = Modifier.clickable { vm.changeWifiOnlyDownloads(!vm.wifiOnlyDownloads) },
+                )
+            }
+            item {
+                ListItem(
+                    headlineContent = { Text("Manage downloads") },
+                    supportingContent = { Text("Queue, pause and resume") },
+                    modifier = Modifier.clickable { vm.navigate(Screen.Downloads) },
+                )
+            }
             item { SectionTitle("Covers") }
             item {
                 ListItem(
@@ -1233,7 +1293,15 @@ fun SettingsScreen(vm: MainViewModel) {
                     modifier = Modifier.clickable { vm.changeCoversOnMobile(!vm.coversOnMobile) },
                 )
             }
+            item { SectionTitle("Backup") }
+            item { BackupRows(vm) { text, action -> confirm = text to action } }
             item { SectionTitle("Library") }
+            item {
+                ListItem(
+                    headlineContent = { Text("Listening stats") },
+                    modifier = Modifier.clickable { vm.navigate(Screen.Stats) },
+                )
+            }
             item {
                 ListItem(
                     headlineContent = { Text("Switch or add a library") },
@@ -1261,4 +1329,44 @@ private fun StorageRow(title: String, detail: String, action: String, enabled: B
         supportingContent = { Text(detail) },
         trailingContent = { OutlinedButton(onClick = onAction, enabled = enabled) { Text(action) } },
     )
+}
+
+private fun cacheLimitLabel(mb: Int) = if (mb >= 1024) "${mb / 1024} GB" else "$mb MB"
+
+/** Back up / restore progress, statuses, lists, bookmarks and settings to a file. */
+@Composable
+private fun BackupRows(vm: MainViewModel, confirm: (String, () -> Unit) -> Unit) {
+    val context = LocalContext.current
+    val saveLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val ok = runCatching {
+            context.contentResolver.openOutputStream(uri)?.use { it.write(vm.exportBackup().toByteArray()) } != null
+        }.getOrDefault(false)
+        vm.message = if (ok) "Backup saved" else "Couldn't save the backup"
+    }
+    val openLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val text = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+        }.getOrNull()
+        if (text == null) vm.message = "Couldn't read that file" else vm.importBackup(text)
+    }
+    Column {
+        ListItem(
+            headlineContent = { Text("Back up to a file") },
+            supportingContent = { Text("Progress, statuses, lists, bookmarks, stats and settings (not the audio)") },
+            modifier = Modifier.clickable {
+                saveLauncher.launch("magnet-streamer-backup-${java.time.LocalDate.now()}.json")
+            },
+        )
+        ListItem(
+            headlineContent = { Text("Restore from a file") },
+            supportingContent = { Text("Replaces what's on this phone") },
+            modifier = Modifier.clickable {
+                confirm("Restore a backup? It replaces your current progress, lists and settings.") {
+                    openLauncher.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
+                }
+            },
+        )
+    }
 }

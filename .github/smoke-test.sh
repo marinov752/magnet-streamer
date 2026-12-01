@@ -35,6 +35,15 @@ tap_node() {
   adb shell input tap $(( ($1 + $3) / 2 )) $(( ($2 + $4) / 2 ))
 }
 tap() { local n; n=$(wait_for "$1" "${2:-30}") || fail "'$1' not found"; tap_node "$n"; sleep 1; }
+# Like tap, but scrolls the screen down until the text shows up.
+tap_scrolling() {
+  local n=""
+  for i in 1 2 3 4 5 6 7 8; do
+    n=$(wait_for "$1" 2) && { tap_node "$n"; sleep 1; return 0; }
+    adb shell input swipe 160 520 160 200 300; sleep 1
+  done
+  fail "'$1' not found (scrolled)"
+}
 app_state() {
   adb shell dumpsys media_session | awk -v p="package=$PKG" 'index($0,p){f=1} f && /state=PlaybackState/{print; exit}'
 }
@@ -67,7 +76,8 @@ tap "Menu"
 tap "Settings & storage"
 wait_for "Stream cache" 10 > /dev/null || fail "settings screen: no stream cache row"
 wait_for "Covers" 5 > /dev/null || fail "settings screen: no covers row"
-tap "Load covers on mobile data"
+tap_scrolling "Download on Wi-Fi only"   # the emulator's network counts as mobile data
+tap_scrolling "Load covers on mobile data"
 shot 0-settings
 adb shell input keyevent KEYCODE_BACK
 sleep 12
@@ -115,9 +125,12 @@ sleep 8
 pos2=$(last_position); echo "after next chapter: ${pos2:-none}"
 [ "${pos2:-0}" -ge 60000 ] || fail "chapter skip did not jump to chapter 2 (${pos2:-none})"
 check_errors "chapter skip"
+tap "Bookmark" 10
+tap "Save" 10
 
 echo "5. Download for offline"
 adb shell input keyevent KEYCODE_BACK; sleep 2      # player -> book page
+wait_for "Bookmarks" 10 > /dev/null || fail "bookmark not shown on the book page"
 tap "Download"
 wait_for "Downloaded" 90 > /dev/null || fail "download never completed"
 shot 4-downloaded
@@ -141,6 +154,21 @@ tap_node "$node"; sleep 2
 dump_ui | grep -q 'Alpha Book' || fail "Favorites list should show Alpha Book"
 dump_ui | grep -q 'Gamma Book' && fail "Favorites list should not show Gamma Book"
 shot 5b-favorites
+
+echo "5c. Downloads + stats screens"
+tap "Menu"
+tap "Downloads"
+wait_for "Downloaded ·" 15 > /dev/null || fail "Downloads screen doesn't list the downloaded book"
+shot 5c-downloads
+adb shell input keyevent KEYCODE_BACK; sleep 2
+tap "Menu"
+tap "Listening stats"
+wait_for "Last 7 days" 15 > /dev/null || fail "stats screen missing"
+shot 5d-stats
+adb shell input keyevent KEYCODE_BACK; sleep 2
+tap "Sort"
+tap "Author"
+wait_for "Alpha Book" 10 > /dev/null || fail "books missing after sorting"
 
 echo "6. Background playback"
 adb shell input keyevent KEYCODE_HOME

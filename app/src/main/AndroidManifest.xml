@@ -44,14 +44,27 @@
             </intent-filter>
         </activity>
 
-        <!-- Background audio/video playback (lock screen + notification controls) -->
+        <!-- Background playback (lock screen + notification controls) and library browsing
+             for Android Auto / car Bluetooth -->
         <service
             android:name=".PlaybackService"
             android:exported="true"
             android:foregroundServiceType="mediaPlayback">
             <intent-filter>
+                <action android:name="androidx.media3.session.MediaLibraryService" />
                 <action android:name="androidx.media3.session.MediaSessionService" />
+                <action android:name="android.media.browse.MediaBrowserService" />
             </intent-filter>
         </service>
+
+        <!-- Read-only access to saved covers for Android Auto and the lock screen -->
+        <provider
+            android:name=".CoverProvider"
+            android:authorities="com.magnetstreamer.covers"
+            android:exported="true" />
+
+        <meta-data
+            android:name="com.google.android.gms.car.application"
+            android:resource="@xml/automotive_app_desc" />
     </application>
 </manifest>

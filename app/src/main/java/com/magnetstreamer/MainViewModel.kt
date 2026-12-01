@@ -25,6 +25,9 @@ sealed interface Screen {
     data class BookDetail(val bookId: Int) : Screen
     data object Player : Screen
     data object Settings : Screen
+    data object Downloads : Screen
+    data object Stats : Screen
+    data class Author(val name: String) : Screen
 }
 
 /** What the library grid shows. */
@@ -100,6 +103,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var message by mutableStateOf<String?>(null)
     var coversOnMobile by mutableStateOf(Prefs.coversOnMobileData(app))
         private set
+    var smartRewind by mutableStateOf(Prefs.smartRewind(app))
+        private set
+    var skipSilence by mutableStateOf(Prefs.skipSilence(app))
+        private set
+    var volumeBoost by mutableStateOf(Prefs.volumeBoost(app))
+        private set
+    var sortMode by mutableStateOf(Prefs.sortMode(app))
+        private set
+    var cacheLimitMb by mutableStateOf(Prefs.cacheLimitMb(app))
+        private set
+    var wifiOnlyDownloads by mutableStateOf(Prefs.wifiOnlyDownloads(app))
+        private set
+    var downloadsAllowed by mutableStateOf(true)
+        private set
+    var pausedDownloads by mutableStateOf<Set<Int>>(emptySet())
+        private set
+    var bookmarks by mutableStateOf<List<Bookmark>>(emptyList())
+        private set
 
     private var bookByFile: Map<Int, Book> = emptyMap()
     private var pollJob: Job? = null
@@ -145,6 +166,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             libraries = Prefs.libraries(ctx)
             offline = Prefs.offlineFiles(ctx, h)
             lists = Prefs.lists(ctx, h)
+            bookmarks = Prefs.bookmarks(ctx, h)
+            pausedDownloads = Prefs.pausedDownloads(ctx, h)
             refreshPositions()
             stack = listOf(Screen.Library)
             poll(h)
@@ -166,6 +189,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 if (booksLoaded && n % 15 == 0) refreshStorage()
+                downloadsAllowed = TorrentEngine.downloadsAllowed
                 n++
                 delay(2000)
             }
@@ -181,6 +205,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (h != hash) return
         books = built
         bookByFile = built.flatMap { b -> b.files.map { it.index to b } }.toMap()
+        LibraryStore.set(h, built, HashMap(meta))
         categories = built.mapNotNull { it.category }.groupingBy { it }.eachCount()
             .toList().sortedWith(compareBy<Pair<String, Int>, String>(NaturalOrder) { it.first })
         if (category != null && categories.none { it.first == category }) category = null
@@ -209,6 +234,109 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun showLibraries() {
         stack = listOf(Screen.Libraries)
+    }
+
+    fun changeSmartRewind(on: Boolean) {
+        Prefs.setSmartRewind(ctx, on)
+        smartRewind = on
+    }
+
+    fun changeSkipSilence(on: Boolean) {
+        Prefs.setSkipSilence(ctx, on)
+        skipSilence = on
+    }
+
+    fun changeVolumeBoost(mb: Int) {
+        Prefs.setVolumeBoost(ctx, mb)
+        volumeBoost = mb
+    }
+
+    fun changeSortMode(mode: SortMode) {
+        Prefs.setSortMode(ctx, mode)
+        sortMode = mode
+    }
+
+    fun changeCacheLimit(mb: Int) {
+        Prefs.setCacheLimitMb(ctx, mb)
+        cacheLimitMb = mb
+    }
+
+    fun changeWifiOnlyDownloads(on: Boolean) {
+        Prefs.setWifiOnlyDownloads(ctx, on)
+        wifiOnlyDownloads = on
+        viewModelScope.launch(Dispatchers.IO) { TorrentEngine.updateDownloadPolicy() }
+        downloadsAllowed = TorrentEngine.downloadsAllowed || !on
+    }
+
+    // ------------------------------------------------------------------ downloads queue
+
+    /** Downloaded or downloading books, in queue order. */
+    fun downloadQueue(): List<Book> {
+        val order = offline.toList()
+        return books.filter { isOffline(it) }.sortedBy { b -> order.indexOf(b.files.first().index) }
+    }
+
+    fun isPaused(book: Book) = book.fileIndices.any { it in pausedDownloads }
+
+    fun setPaused(book: Book, paused: Boolean) {
+        val h = hash ?: return
+        pausedDownloads = if (paused) pausedDownloads + book.fileIndices else pausedDownloads - book.fileIndices.toSet()
+        viewModelScope.launch(Dispatchers.IO) { runCatching { TorrentEngine.setDownloadPaused(h, book.fileIndices, paused) } }
+    }
+
+    fun setAllPaused(paused: Boolean) {
+        val h = hash ?: return
+        val files = downloadQueue().filter { downloaded(it) < 0.999f }.flatMap { it.fileIndices }
+        pausedDownloads = if (paused) pausedDownloads + files else emptySet()
+        viewModelScope.launch(Dispatchers.IO) { runCatching { TorrentEngine.setDownloadPaused(h, files, paused) } }
+    }
+
+    // ------------------------------------------------------------------ bookmarks
+
+    fun bookmarksOf(book: Book): List<Bookmark> = bookmarks.filter { it.bookId == book.id }.sortedWith(
+        compareBy<Bookmark>({ book.fileIndices.indexOf(it.fileIndex) }, { it.positionMs }),
+    )
+
+    fun addBookmark(book: Book, fileIndex: Int, positionMs: Long, note: String) {
+        val h = hash ?: return
+        val b = Bookmark(java.util.UUID.randomUUID().toString(), book.id, fileIndex, positionMs, note.trim(), System.currentTimeMillis())
+        bookmarks = bookmarks + b
+        Prefs.saveBookmarks(ctx, h, bookmarks)
+        message = "Bookmark saved at ${formatDuration(positionMs)}"
+    }
+
+    fun deleteBookmark(id: String) {
+        val h = hash ?: return
+        bookmarks = bookmarks.filter { it.id != id }
+        Prefs.saveBookmarks(ctx, h, bookmarks)
+    }
+
+    // ------------------------------------------------------------------ authors
+
+    fun booksBy(author: String): List<Book> =
+        books.filter { authorOf(it).equals(author, ignoreCase = true) }
+
+    // ------------------------------------------------------------------ backup
+
+    fun exportBackup(): String = Prefs.exportJson(ctx)
+
+    /** Restores a backup, then reopens the library it contains. */
+    fun importBackup(json: String) {
+        if (!Prefs.importJson(ctx, json)) {
+            message = "That file isn't a Magnet Streamer backup"
+            return
+        }
+        libraries = Prefs.libraries(ctx)
+        coversOnMobile = Prefs.coversOnMobileData(ctx)
+        smartRewind = Prefs.smartRewind(ctx)
+        skipSilence = Prefs.skipSilence(ctx)
+        volumeBoost = Prefs.volumeBoost(ctx)
+        sortMode = Prefs.sortMode(ctx)
+        cacheLimitMb = Prefs.cacheLimitMb(ctx)
+        wifiOnlyDownloads = Prefs.wifiOnlyDownloads(ctx)
+        hash = null
+        message = "Backup restored"
+        libraries.firstOrNull()?.let { openLibrary(it.magnet) } ?: run { stack = listOf(Screen.Libraries) }
     }
 
     fun changeCoversOnMobile(on: Boolean) {
@@ -296,7 +424,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 (cat == null || b.category == cat) &&
                 (q.isEmpty() || titleOf(b).contains(q, ignoreCase = true) ||
                     (authorOf(b)?.contains(q, ignoreCase = true) ?: false))
+        }.let { sorted(it) }
+    }
+
+    private fun sorted(list: List<Book>): List<Book> = when (sortMode) {
+        SortMode.TITLE -> list.sortedWith(compareBy<Book, String>(NaturalOrder) { titleOf(it) })
+        SortMode.AUTHOR -> list.sortedWith(
+            compareBy<Book, String>(NaturalOrder) { authorOf(it) ?: "\uFFFF" }.thenBy(NaturalOrder) { titleOf(it) },
+        )
+        SortMode.RECENT -> {
+            val lastPlayed = HashMap<Int, Long>()
+            for (p in positions) bookByFile[p.fileIndex]?.let { b -> lastPlayed.merge(b.id, p.time) { a, c -> maxOf(a, c) } }
+            list.sortedWith(compareByDescending<Book> { lastPlayed[it.id] ?: 0L }.thenBy(NaturalOrder) { titleOf(it) })
         }
+        // Duration once known (read from the file), otherwise size as a stand-in.
+        SortMode.LENGTH -> list.sortedByDescending { meta[it.id]?.durationMs?.takeIf { d -> d > 0 } ?: (it.size / 16) }
     }
 
     fun isOffline(book: Book) = book.fileIndices.all { it in offline }
@@ -346,6 +488,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             } ?: return@launch
             if (h != hash) return@launch
             meta[book.id] = BookMeta(info.title, info.artist, info.durationMs, info.chapters)
+            LibraryStore.meta = HashMap(meta)
             withContext(Dispatchers.IO) {
                 if (book.cover == null) info.cover?.let { Covers.store(ctx, h, book.id, it) }
                 Library.saveMeta(ctx, h, HashMap(meta))
@@ -420,38 +563,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             message = "Player is starting, try again in a second"
             return
         }
-        val resume = resumePoint(book)
-        val startFile = fileIndex ?: resume?.fileIndex ?: book.files.first().index
-        var startPos = positionMs ?: if (resume != null && resume.fileIndex == startFile) resume.positionMs else 0L
-        // Finished? Start over.
-        if (positionMs == null && resume != null && resume.durationMs > 0 &&
-            resume.positionMs > resume.durationMs - 5_000 && startFile == book.files.last().index
-        ) startPos = 0L
-
         // Playing a book puts it on the Listening shelf (unless it is finished and only resumed).
         if (statuses[book.id] != BookStatus.LISTENING &&
             (statuses[book.id] != BookStatus.FINISHED || positionMs == null)
         ) setStatus(book, BookStatus.LISTENING)
-        val artwork = Covers.jpegBytes(ctx, h, book.id)
-        val title = titleOf(book)
-        val items = book.files.map { f ->
-            val url = StreamServer.url(h, f)
-            val md = MediaMetadata.Builder()
-                .setTitle(if (book.files.size > 1) f.name.substringBeforeLast('.') else title)
-                .setAlbumTitle(title)
-                .setArtist(authorOf(book))
-                // Lets the player mark the book finished when it reaches the end.
-                .setExtras(android.os.Bundle().apply { putInt(PlaybackService.EXTRA_BOOK_ID, book.id) })
-            if (artwork != null) md.setArtworkData(artwork, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-            MediaItem.Builder()
-                .setMediaId(PlaybackService.mediaId(h, f.index))
-                .setUri(url)
-                .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(Uri.parse(url)).build())
-                .setMediaMetadata(md.build())
-                .build()
-        }
-        val startIndex = book.files.indexOfFirst { it.index == startFile }.coerceAtLeast(0)
-        player.setMediaItems(items, startIndex, startPos)
+        LibraryStore.meta = HashMap(meta)
+        val (startIndex, startPos) = Playlists.start(ctx, h, book, fileIndex, positionMs)
+        player.setMediaItems(Playlists.items(ctx, h, book), startIndex, startPos)
         player.prepare()
         player.play()
     }

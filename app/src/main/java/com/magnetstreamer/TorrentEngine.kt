@@ -1,6 +1,9 @@
 package com.magnetstreamer
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.system.Os
 import android.util.Log
 import org.libtorrent4j.AddTorrentParams
@@ -84,7 +87,6 @@ object TorrentEngine {
 
     private const val TAG = "MagnetStreamer"
     private const val READ_AHEAD_BYTES = 24L * 1024 * 1024
-    private const val CACHE_LIMIT_BYTES = 1024L * 1024 * 1024
 
     private val session = SessionManager(false)
     private val pieceSignal = Object()
@@ -101,7 +103,8 @@ object TorrentEngine {
 
     private class TState(val hash: String) {
         var magnet: String? = null
-        val offline = HashSet<Int>()
+        val offline = LinkedHashSet<Int>() // the download queue, in the order books were added
+        val paused = HashSet<Int>() // queued downloads the user paused
         val wantedFiles = HashSet<Int>() // file priority > 0 in the current session
         val windows = HashMap<Long, Window>()
         var forceClean = false
@@ -167,6 +170,7 @@ object TorrentEngine {
             params.setPosixDiskIO()
             session.start(params)
             ready.countDown()
+            watchNetwork()
 
             thread(isDaemon = true, name = "engine-tick") {
                 var n = 0
@@ -192,7 +196,10 @@ object TorrentEngine {
         listOfNotNull(hash, ti?.infoHashes()?.best?.toHex()).distinct().map { File(downloadDir, ".$it.parts") }
 
     private fun state(hash: String): TState = states.getOrPut(hash) {
-        TState(hash).also { it.offline.addAll(Prefs.offlineFiles(app, hash)) }
+        TState(hash).also {
+            it.offline.addAll(Prefs.offlineFiles(app, hash))
+            it.paused.addAll(Prefs.pausedDownloads(app, hash))
+        }
     }
 
     // ------------------------------------------------------------------ adding torrents
@@ -373,11 +380,99 @@ object TorrentEngine {
     }
 
     private fun priorityFor(st: TState, fs: FileStorage, piece: Int): Priority {
+        // What the listener needs right now always comes first.
         if (st.windows.values.any { piece in it.pieces }) return Priority.TOP_PRIORITY
+        if (!downloadsAllowed) return Priority.IGNORE
+        var best = Priority.IGNORE
         for (f in fs.fileIndexAtPiece(piece)..fs.lastFileIndexAtPiece(piece)) {
-            if (f in st.offline) return Priority.DEFAULT
+            if (f !in st.offline || f in st.paused) continue
+            val p = queuePriority(st, f)
+            if (p.swig() > best.swig()) best = p
         }
-        return Priority.IGNORE
+        return best
+    }
+
+    /** Earlier in the download queue = higher priority, so books finish one after another. */
+    private fun queuePriority(st: TState, fileIndex: Int): Priority =
+        when (st.offline.asSequence().filter { it !in st.paused }.indexOf(fileIndex)) {
+            0 -> Priority.SIX
+            1 -> Priority.FIVE
+            2 -> Priority.DEFAULT
+            3 -> Priority.THREE
+            4 -> Priority.TWO
+            else -> Priority.LOW
+        }
+
+    /** Recomputes piece priorities of the queued files (and [extra] files). */
+    private fun reapply(hash: String, extra: Collection<Int>) {
+        val h = find(hash) ?: return
+        val ti = h.torrentFile() ?: return
+        val st = state(hash)
+        synchronized(lock) {
+            val fs = ti.files()
+            for (f in (st.offline + extra).toSet()) {
+                if (f in st.offline) ensureWanted(h, st, fs, f)
+                if (fs.fileSize(f) == 0L) continue
+                for (p in fs.pieceIndexAtFile(f)..fs.lastPieceIndexAtFile(f)) {
+                    h.piecePriority(p, priorityFor(st, fs, p))
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ download policy
+
+    /** False while "Wi-Fi only downloads" is on and the phone is on a metered network. */
+    @Volatile
+    var downloadsAllowed = true
+        private set
+
+    @Volatile
+    private var onMeteredNetwork = false
+
+    private fun watchNetwork() {
+        val cm = app.getSystemService(ConnectivityManager::class.java) ?: return
+        onMeteredNetwork = cm.isActiveNetworkMetered
+        downloadsAllowed = !(Prefs.wifiOnlyDownloads(app) && onMeteredNetwork)
+        runCatching {
+            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    val metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                    if (metered != onMeteredNetwork) {
+                        onMeteredNetwork = metered
+                        updateDownloadPolicy()
+                    }
+                }
+            })
+        }
+    }
+
+    /** Re-evaluates whether queued downloads may run (network or setting changed). */
+    fun updateDownloadPolicy() {
+        val allowed = !(Prefs.wifiOnlyDownloads(app) && onMeteredNetwork)
+        if (allowed == downloadsAllowed) return
+        downloadsAllowed = allowed
+        thread(isDaemon = true, name = "download-policy") {
+            for (hash in states.keys) {
+                runCatching {
+                    reapply(hash, emptyList())
+                    if (allowed) find(hash)?.let { findPeersIfNone(hash, it) }
+                }
+            }
+        }
+    }
+
+    fun isDownloadPaused(hash: String, fileIndex: Int) = fileIndex in state(hash).paused
+
+    /** Pauses or resumes queued downloads. */
+    fun setDownloadPaused(hash: String, files: List<Int>, paused: Boolean) {
+        val st = state(hash)
+        synchronized(lock) {
+            if (paused) st.paused.addAll(files) else st.paused.removeAll(files.toSet())
+            Prefs.savePausedDownloads(app, hash, st.paused)
+        }
+        reapply(hash, files)
+        if (!paused) find(hash)?.let { findPeersIfNone(hash, it) }
     }
 
 
@@ -387,21 +482,19 @@ object TorrentEngine {
     fun setOffline(hash: String, files: List<Int>, on: Boolean) {
         val st = state(hash)
         synchronized(lock) {
-            if (on) st.offline.addAll(files) else st.offline.removeAll(files.toSet())
+            if (on) {
+                st.offline.addAll(files)
+            } else {
+                st.offline.removeAll(files.toSet())
+                st.paused.removeAll(files.toSet())
+                Prefs.savePausedDownloads(app, hash, st.paused)
+            }
             Prefs.saveOfflineFiles(app, hash, st.offline)
         }
         val h = find(hash) ?: return
-        val ti = h.torrentFile() ?: return
-        synchronized(lock) {
-            val fs = ti.files()
-            for (f in files) {
-                ensureWanted(h, st, fs, f)
-                if (fs.fileSize(f) == 0L) continue
-                for (p in fs.pieceIndexAtFile(f)..fs.lastPieceIndexAtFile(f)) {
-                    h.piecePriority(p, priorityFor(st, fs, p))
-                }
-            }
-        }
+        h.torrentFile() ?: return
+        files.forEach { f -> synchronized(lock) { h.torrentFile()?.files()?.let { ensureWanted(h, st, it, f) } } }
+        reapply(hash, files) // queue positions shift for every queued book
         if (on) findPeersIfNone(hash, h)
         h.saveResumeData(TorrentHandle.SAVE_INFO_DICT)
     }
@@ -606,7 +699,8 @@ object TorrentEngine {
         p.set_piece_priorities(byte_vector())
         val ti = params.torrentInfo ?: return
         val keep = st.offline + Prefs.recentFiles(app, st.hash, 1)
-        if (!st.forceClean && cacheBytes(st.hash, ti, keep) < CACHE_LIMIT_BYTES) return
+        val limit = Prefs.cacheLimitMb(app) * 1024L * 1024
+        if (!st.forceClean && cacheBytes(st.hash, ti, keep) < limit) return
         st.forceClean = false
 
         val fs = ti.files()
