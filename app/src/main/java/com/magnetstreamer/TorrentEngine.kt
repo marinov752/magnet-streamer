@@ -70,7 +70,9 @@ object TorrentEngine {
     fun start(context: Context) {
         synchronized(this) {
             if (ready.count == 0L) return
-            downloadDir = File(context.getExternalFilesDir(null) ?: context.filesDir, "torrents")
+            // Internal app storage (ext4/f2fs): avoids the FUSE layer on Android/data, which is
+            // slow and unreliable for libtorrent's memory-mapped writes.
+            downloadDir = File(context.filesDir, "torrents")
             downloadDir.mkdirs()
 
             session.addListener(object : AlertListener {

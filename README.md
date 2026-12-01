@@ -34,8 +34,8 @@ Every push to `main` builds a new APK with GitHub Actions and publishes it as a 
 | `PlaybackService` | Media3 `MediaSessionService` running ExoPlayer, for background playback. |
 | `MainActivity` / `Screens` | The Jetpack Compose UI. |
 
-Downloaded data is stored in the app's own storage
-(`Android/data/com.magnetstreamer/files/torrents`) and is removed when you uninstall the app.
+Downloaded data is kept in the app's private storage. It is removed when you use **Clear all**,
+remove the torrent, or uninstall the app.
 
 ## Building locally
 
