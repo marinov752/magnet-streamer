@@ -68,7 +68,9 @@ object Mp4Chapters {
     private fun tags(m: ByteArray, root: Box): Map<String, ByteArray> {
         val meta = path(m, root, "udta", "meta") ?: return emptyMap()
         // ISO "meta" is a full box (4 bytes version/flags before its children); QuickTime's is not.
-        val childrenStart = if (fourcc(m, meta.start + 4) == "hdlr") meta.start + 4 else meta.start
+        // QuickTime style: the first child's type is at +4; ISO style: at +8.
+        val quickTimeStyle = fourcc(m, meta.start + 4) in setOf("hdlr", "ilst", "keys", "mhdr")
+        val childrenStart = if (quickTimeStyle) meta.start else meta.start + 4
         val ilst = children(m, childrenStart, meta.end).firstOrNull { it.type == "ilst" } ?: return emptyMap()
         val out = HashMap<String, ByteArray>()
         for (item in children(m, ilst.start, ilst.end)) {
