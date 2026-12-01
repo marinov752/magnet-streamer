@@ -44,6 +44,19 @@ tap_scrolling() {
   done
   fail "'$1' not found (scrolled)"
 }
+# Pop-up menus are separate windows that uiautomator dump doesn't include, so this opens the
+# menu button whose label contains $1 and taps item number $2 (from 0) by its position:
+# Material 3 menus open just below the button, with 8dp padding and 48dp-tall items.
+tap_menu() {
+  local item=$2 n b density
+  n=$(wait_for "$1" 30) || fail "'$1' not found"
+  tap_node "$n"; sleep 2
+  b=$(echo "$n" | grep -o 'bounds="\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]"' | head -1 | grep -o '[0-9]*')
+  density=$(adb shell wm density | grep -o '[0-9]*' | tail -1)
+  set -- $b
+  adb shell input tap $(( ($1 + $3) / 2 )) $(( $4 + (32 + 48 * item) * density / 160 ))
+  sleep 1
+}
 app_state() {
   adb shell dumpsys media_session | awk -v p="package=$PKG" 'index($0,p){f=1} f && /state=PlaybackState/{print; exit}'
 }
@@ -72,8 +85,7 @@ wait_for "Alpha Book" 120 > /dev/null || fail "library never showed its books"
 wait_for "Gamma Book" 10 > /dev/null || fail "folder book (Gamma) missing"
 wait_for "Test Author" 5 > /dev/null || fail "author from 'Author - Title' file name missing"
 # The emulator's network is metered (3G): allow covers on mobile data in Settings.
-tap "Menu"
-tap "Settings & storage"
+tap_menu "Menu" 2   # Settings & storage
 wait_for "Stream cache" 10 > /dev/null || fail "settings screen: no stream cache row"
 wait_for "Covers" 5 > /dev/null || fail "settings screen: no covers row"
 tap_scrolling "Download on Wi-Fi only"   # the emulator's network counts as mobile data
@@ -156,18 +168,15 @@ dump_ui | grep -q 'Gamma Book' && fail "Favorites list should not show Gamma Boo
 shot 5b-favorites
 
 echo "5c. Downloads + stats screens"
-tap "Menu"
-tap "Downloads"
+tap_menu "Menu" 0   # Downloads
 wait_for "Downloaded ·" 15 > /dev/null || fail "Downloads screen doesn't list the downloaded book"
 shot 5c-downloads
 adb shell input keyevent KEYCODE_BACK; sleep 2
-tap "Menu"
-tap "Listening stats"
+tap_menu "Menu" 1   # Listening stats
 wait_for "Last 7 days" 15 > /dev/null || fail "stats screen missing"
 shot 5d-stats
 adb shell input keyevent KEYCODE_BACK; sleep 2
-tap "Sort"
-tap "Author"
+tap_menu "Sort" 1   # Author
 wait_for "Alpha Book" 10 > /dev/null || fail "books missing after sorting"
 
 echo "6. Background playback"
