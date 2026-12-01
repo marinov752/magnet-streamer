@@ -13,6 +13,8 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.widget.Toast
+import androidx.media3.cast.CastPlayer
+import androidx.media3.cast.SessionAvailabilityListener
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -89,6 +91,7 @@ class PlaybackService : MediaLibraryService() {
 
     private var mediaSession: MediaLibrarySession? = null
     private var exo: ExoPlayer? = null
+    private var castPlayer: CastPlayer? = null
     private val handler = Handler(Looper.getMainLooper())
     private val background = MoreExecutors.listeningDecorator(Executors.newSingleThreadExecutor())
     private var ticks = 0
@@ -152,22 +155,7 @@ class PlaybackService : MediaLibraryService() {
         applyAudioSettings()
         Prefs.shared(this).registerOnSharedPreferenceChangeListener(prefsListener)
 
-        player.addListener(object : Player.Listener {
-            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                savePosition()
-                applyBookSpeed(mediaItem)
-            }
-
-            override fun onIsPlayingChanged(isPlaying: Boolean) = savePosition()
-
-            override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_ENDED) markFinished()
-            }
-
-            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) = smartRewind(playWhenReady)
-
-            override fun onPlaybackParametersChanged(params: PlaybackParameters) = rememberSpeed(params.speed)
-        })
+        player.addListener(playerListener)
 
         val openApp = PendingIntent.getActivity(
             this, 0,
@@ -178,6 +166,7 @@ class PlaybackService : MediaLibraryService() {
         mediaSession = MediaLibrarySession.Builder(this, player, LibraryCallback())
             .setSessionActivity(openApp)
             .build()
+        setUpCast()
 
         handler.postDelayed(tick, TICK_MS)
     }
@@ -198,13 +187,76 @@ class PlaybackService : MediaLibraryService() {
         savePosition()
         Prefs.addListening(this, listenedMs / 1_000)
         runCatching { loudness?.release() }
-        mediaSession?.run {
-            player.release()
-            release()
-        }
+        castPlayer?.setSessionAvailabilityListener(null)
+        castPlayer?.release()
+        exo?.release()
+        mediaSession?.release()
         mediaSession = null
         background.shutdown()
         super.onDestroy()
+    }
+
+    private val playerListener = object : Player.Listener {
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            savePosition()
+            applyBookSpeed(mediaItem)
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) = savePosition()
+
+        override fun onPlaybackStateChanged(state: Int) {
+            if (state == Player.STATE_ENDED) markFinished()
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) = smartRewind(playWhenReady)
+
+        override fun onPlaybackParametersChanged(params: PlaybackParameters) = rememberSpeed(params.speed)
+    }
+
+    // ------------------------------------------------------------------ Chromecast
+
+    /** When a Cast session starts, playback moves to the Chromecast (and back when it ends). */
+    private fun setUpCast() {
+        val castContext = Cast.context(this) ?: return
+        val cp = runCatching { CastPlayer(castContext) }.getOrNull() ?: return
+        castPlayer = cp
+        cp.addListener(playerListener)
+        cp.setSessionAvailabilityListener(object : SessionAvailabilityListener {
+            override fun onCastSessionAvailable() = switchPlayer(cp)
+            override fun onCastSessionUnavailable() {
+                exo?.let { switchPlayer(it) }
+            }
+        })
+        if (cp.isCastSessionAvailable) switchPlayer(cp)
+    }
+
+    private val casting: Boolean get() = castPlayer != null && mediaSession?.player === castPlayer
+
+    /** Items for whichever player is active: LAN URLs for the Chromecast, local ones otherwise. */
+    private fun forActivePlayer(items: List<MediaItem>): List<MediaItem> =
+        if (casting) items.map { Cast.toCastItem(this, it) } else items
+
+    private fun switchPlayer(target: Player) {
+        val session = mediaSession ?: return
+        val current = session.player
+        if (current === target) return
+        val items = (0 until current.mediaItemCount).map { current.getMediaItemAt(it) }
+        val index = current.currentMediaItemIndex
+        val position = current.currentPosition
+        val playWhenReady = current.playWhenReady
+        val speed = current.playbackParameters.speed
+        savePosition()
+        current.stop()
+        if (items.isNotEmpty()) {
+            val moved = if (target === castPlayer) items.map { Cast.toCastItem(this, it) } else items.map { Cast.toLocalItem(it) }
+            target.setMediaItems(moved, index, position)
+            target.setPlaybackSpeed(speed)
+            target.playWhenReady = playWhenReady
+            target.prepare()
+        }
+        session.player = target
+        lastBookKey = null
+        Log.i(TAG, if (target === castPlayer) "playback moved to Chromecast" else "playback back on the phone")
     }
 
     // ------------------------------------------------------------------ book of the current item
@@ -407,7 +459,7 @@ class PlaybackService : MediaLibraryService() {
                 val uri = item.requestMetadata.mediaUri
                 if (uri != null) item.buildUpon().setUri(uri).build() else item
             }.toMutableList()
-            return Futures.immediateFuture(resolved)
+            return Futures.immediateFuture(forActivePlayer(resolved).toMutableList())
         }
 
         /** A book picked in Android Auto: play the whole book from where it was left. */
@@ -433,7 +485,7 @@ class PlaybackService : MediaLibraryService() {
                         Prefs.setStatus(ctx, hash, book.id, BookStatus.LISTENING)
                     }
                     val (index, pos) = Playlists.start(ctx, hash, book)
-                    MediaSession.MediaItemsWithStartPosition(Playlists.items(ctx, hash, book), index, pos)
+                    MediaSession.MediaItemsWithStartPosition(forActivePlayer(Playlists.items(ctx, hash, book)), index, pos)
                 }
             }
         }

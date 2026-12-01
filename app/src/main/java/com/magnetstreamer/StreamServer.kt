@@ -12,15 +12,21 @@ import java.io.IOException
 import java.io.InputStream
 
 /**
- * Tiny HTTP server on 127.0.0.1 that serves torrent files with HTTP Range support,
- * so ExoPlayer (or VLC etc.) can play and seek while the torrent downloads.
+ * Tiny HTTP server that serves torrent files with HTTP Range support, so the player can play
+ * and seek while the torrent downloads. It listens on all interfaces so a Chromecast on the same
+ * Wi-Fi can stream from the phone; every URL carries a random secret made at app start, so other
+ * devices on the network can't browse it.
  *
- * URL format: http://127.0.0.1:<port>/t/<infohash>/<fileIndex>/<fileName>
+ * URL formats: http://<host>:<port>/<secret>/t/<infohash>/<fileIndex>/<fileName>
+ *              http://<host>:<port>/<secret>/cover/<infohash>/<bookId>.jpg
  */
-class StreamServer private constructor() : NanoHTTPD("127.0.0.1", 0) {
+class StreamServer private constructor(private val context: android.content.Context) : NanoHTTPD(null, 0) {
 
     override fun serve(session: IHTTPSession): Response {
-        val parts = session.uri.trim('/').split('/')
+        val all = session.uri.trim('/').split('/')
+        if (all.isEmpty() || all[0] != secret) return text(Response.Status.FORBIDDEN, "Forbidden")
+        val parts = all.drop(1)
+        if (parts.size == 3 && parts[0] == "cover") return cover(parts[1], parts[2].removeSuffix(".jpg"))
         if (parts.size < 3 || parts[0] != "t") return text(Response.Status.NOT_FOUND, "Not found")
         val hash = parts[1]
         val index = parts[2].toIntOrNull() ?: return text(Response.Status.NOT_FOUND, "Bad file index")
@@ -75,25 +81,49 @@ class StreamServer private constructor() : NanoHTTPD("127.0.0.1", 0) {
         }
     }
 
+    private fun cover(hash: String, bookId: String): Response {
+        val id = bookId.toIntOrNull() ?: return text(Response.Status.NOT_FOUND, "Not found")
+        val bytes = Covers.jpegBytes(context, hash, id) ?: return text(Response.Status.NOT_FOUND, "No cover")
+        return NanoHTTPD.newFixedLengthResponse(Response.Status.OK, "image/jpeg", ByteArrayInputStream(bytes), bytes.size.toLong())
+    }
+
     private fun text(status: Response.Status, msg: String): Response =
         NanoHTTPD.newFixedLengthResponse(status, "text/plain", msg)
 
     companion object {
         @Volatile
         private var instance: StreamServer? = null
+        private lateinit var appContext: android.content.Context
+
+        /** Random per app run; required in every URL. */
+        private val secret: String = java.security.SecureRandom().let { r ->
+            ByteArray(12).also { r.nextBytes(it) }.joinToString("") { "%02x".format(it) }
+        }
+
+        fun init(context: android.content.Context) {
+            appContext = context.applicationContext
+        }
 
         @Synchronized
         fun ensureStarted(): StreamServer {
             instance?.let { if (it.isAlive) return it }
-            val server = StreamServer()
+            val server = StreamServer(appContext)
             server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, true)
             instance = server
             return server
         }
 
-        fun url(hash: String, file: TorrentFile): String {
+        /** URL for the phone's own player. */
+        fun url(hash: String, file: TorrentFile): String = urlFor("127.0.0.1", hash, file.index, file.name)
+
+        fun urlFor(host: String, hash: String, fileIndex: Int, fileName: String): String {
             val port = ensureStarted().listeningPort
-            return "http://127.0.0.1:$port/t/$hash/${file.index}/${Uri.encode(file.name)}"
+            return "http://$host:$port/$secret/t/$hash/$fileIndex/${Uri.encode(fileName)}"
+        }
+
+        fun coverUrl(host: String, hash: String, bookId: Int): String {
+            val port = ensureStarted().listeningPort
+            return "http://$host:$port/$secret/cover/$hash/$bookId.jpg"
         }
     }
 }

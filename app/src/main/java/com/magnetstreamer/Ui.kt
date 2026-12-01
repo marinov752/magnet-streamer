@@ -441,6 +441,7 @@ fun LibraryScreen(vm: MainViewModel, player: Player?, ui: PlayerUi, nowBook: Boo
                     }
                 },
                 actions = {
+                    if (!searching) CastButton()
                     IconButton(onClick = {
                         searching = !searching
                         if (!searching) vm.query = ""
@@ -1060,6 +1061,7 @@ fun PlayerScreen(vm: MainViewModel, book: Book, player: Player, ui: PlayerUi) {
                 },
                 navigationIcon = { IconButton(onClick = { vm.back() }) { Icon(AppIcons.ExpandMore, "Close") } },
                 actions = {
+                    CastButton()
                     TextButton(onClick = { vm.navigate(Screen.BookDetail(book.id)) }) { Text("Book") }
                 },
             )
@@ -1079,6 +1081,14 @@ fun PlayerScreen(vm: MainViewModel, book: Book, player: Player, ui: PlayerUi) {
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
+            Cast.deviceName(LocalContext.current)?.let { device ->
+                Text(
+                    "Casting to $device",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = 2.dp),
+                )
+            }
             Text(
                 listOfNotNull(pos.label, vm.authorOf(book).takeIf { pos.label == null }).joinToString(" · "),
                 style = MaterialTheme.typography.bodyMedium,
