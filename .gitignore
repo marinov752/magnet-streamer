@@ -1,0 +1,15 @@
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+.DS_Store
+captures/
+.externalNativeBuild/
+.cxx/
+
+# signing keys never go in the repo
+*.p12
+*.jks
+*.keystore
+*.pem

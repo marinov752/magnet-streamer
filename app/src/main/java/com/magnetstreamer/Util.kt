@@ -1,0 +1,105 @@
+package com.magnetstreamer
+
+import java.util.Locale
+
+object Media {
+    private val audioExt = setOf(
+        "mp3", "m4a", "m4b", "aac", "ogg", "oga", "opus", "flac", "wav", "wma", "mka", "aif", "aiff", "amr"
+    )
+    private val videoExt = setOf(
+        "mp4", "m4v", "mkv", "webm", "avi", "mov", "wmv", "flv", "ts", "m2ts", "mts", "mpg", "mpeg", "3gp", "ogv"
+    )
+
+    fun ext(name: String) = name.substringAfterLast('.', "").lowercase(Locale.US)
+    fun isAudio(name: String) = ext(name) in audioExt
+    fun isVideo(name: String) = ext(name) in videoExt
+    fun isMedia(name: String) = isAudio(name) || isVideo(name)
+
+    fun mime(name: String): String = when (ext(name)) {
+        "mp3" -> "audio/mpeg"
+        "m4a", "m4b" -> "audio/mp4"
+        "aac" -> "audio/aac"
+        "ogg", "oga" -> "audio/ogg"
+        "opus" -> "audio/opus"
+        "flac" -> "audio/flac"
+        "wav" -> "audio/wav"
+        "wma" -> "audio/x-ms-wma"
+        "mka" -> "audio/x-matroska"
+        "aif", "aiff" -> "audio/aiff"
+        "amr" -> "audio/amr"
+        "mp4", "m4v" -> "video/mp4"
+        "mkv" -> "video/x-matroska"
+        "webm" -> "video/webm"
+        "avi" -> "video/x-msvideo"
+        "mov" -> "video/quicktime"
+        "wmv" -> "video/x-ms-wmv"
+        "flv" -> "video/x-flv"
+        "ts", "m2ts", "mts" -> "video/mp2t"
+        "mpg", "mpeg" -> "video/mpeg"
+        "3gp" -> "video/3gpp"
+        "ogv" -> "video/ogg"
+        "txt", "nfo", "log", "cue" -> "text/plain"
+        "jpg", "jpeg" -> "image/jpeg"
+        "png" -> "image/png"
+        "pdf" -> "application/pdf"
+        "epub" -> "application/epub+zip"
+        else -> "application/octet-stream"
+    }
+
+    fun icon(name: String) = when {
+        isAudio(name) -> "🎧"
+        isVideo(name) -> "🎬"
+        ext(name) in setOf("jpg", "jpeg", "png", "gif", "webp") -> "🖼"
+        ext(name) in setOf("pdf", "epub", "txt", "nfo") -> "📄"
+        else -> "📦"
+    }
+}
+
+fun formatBytes(bytes: Long): String {
+    if (bytes < 1024) return "$bytes B"
+    val units = arrayOf("KB", "MB", "GB", "TB")
+    var value = bytes / 1024.0
+    var i = 0
+    while (value >= 1024 && i < units.size - 1) {
+        value /= 1024; i++
+    }
+    return String.format(Locale.US, if (value < 10) "%.1f %s" else "%.0f %s", value, units[i])
+}
+
+fun formatDuration(ms: Long): String {
+    val total = ms / 1000
+    val h = total / 3600
+    val m = (total % 3600) / 60
+    val s = total % 60
+    return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+    else String.format(Locale.US, "%d:%02d", m, s)
+}
+
+/** Sorts "Chapter 2" before "Chapter 10" — important for audiobook chapters. */
+object NaturalOrder : Comparator<String> {
+    private val chunk = Regex("\\d+|\\D+")
+    override fun compare(a: String, b: String): Int {
+        val ca = chunk.findAll(a.lowercase(Locale.US)).map { it.value }.toList()
+        val cb = chunk.findAll(b.lowercase(Locale.US)).map { it.value }.toList()
+        for (i in 0 until minOf(ca.size, cb.size)) {
+            val x = ca[i]
+            val y = cb[i]
+            val cmp = if (x[0].isDigit() && y[0].isDigit()) {
+                val nx = x.trimStart('0')
+                val ny = y.trimStart('0')
+                if (nx.length != ny.length) nx.length - ny.length else nx.compareTo(ny)
+            } else x.compareTo(y)
+            if (cmp != 0) return cmp
+        }
+        return ca.size - cb.size
+    }
+}
+
+/** Accepts a full magnet link, a bare 40-char hex info-hash, or text containing a magnet link. */
+fun normalizeMagnet(input: String): String? {
+    val text = input.trim()
+    val found = Regex("magnet:\\?[^\\s\"'<>]+", RegexOption.IGNORE_CASE).find(text)?.value
+    if (found != null) return found
+    if (Regex("^[0-9a-fA-F]{40}$").matches(text)) return "magnet:?xt=urn:btih:$text"
+    return null
+}
