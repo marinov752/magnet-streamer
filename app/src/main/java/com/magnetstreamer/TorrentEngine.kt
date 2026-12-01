@@ -361,6 +361,26 @@ object TorrentEngine {
         }
     }
 
+    /** Gives [fileIndex] a non-zero file priority so its data is written to the real file. */
+    private fun ensureWanted(h: TorrentHandle, st: TState, fs: FileStorage, fileIndex: Int) {
+        if (!st.wantedFiles.add(fileIndex)) return
+        h.filePriority(fileIndex, Priority.DEFAULT)
+        if (fs.fileSize(fileIndex) == 0L) return
+        // A file priority sets all its pieces; keep only what is actually needed.
+        for (p in fs.pieceIndexAtFile(fileIndex)..fs.lastPieceIndexAtFile(fileIndex)) {
+            h.piecePriority(p, priorityFor(st, fs, p))
+        }
+    }
+
+    private fun priorityFor(st: TState, fs: FileStorage, piece: Int): Priority {
+        if (st.windows.values.any { piece in it.pieces }) return Priority.TOP_PRIORITY
+        for (f in fs.fileIndexAtPiece(piece)..fs.lastFileIndexAtPiece(piece)) {
+            if (f in st.offline) return Priority.DEFAULT
+        }
+        return Priority.IGNORE
+    }
+
+
     fun isOffline(hash: String, fileIndex: Int) = state(hash).offline.contains(fileIndex)
 
     /** Marks files for offline listening (download completely) or back to stream-only. */
