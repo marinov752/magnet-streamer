@@ -2,6 +2,16 @@ package com.magnetstreamer
 
 data class Chapter(val startMs: Long, val title: String)
 
+/** Tags and structure read from an MP4/M4B file's moov box. */
+class Mp4Info(
+    val title: String?,
+    val artist: String?,
+    val album: String?,
+    val durationMs: Long,
+    val chapters: List<Chapter>,
+    val cover: ByteArray?,
+)
+
 /** Random access to a file's bytes. May block until the bytes are downloaded. */
 fun interface ByteSource {
     fun read(position: Long, length: Int): ByteArray
@@ -19,12 +29,55 @@ object Mp4Chapters {
 
     fun read(src: ByteSource, fileSize: Long): List<Chapter> = try {
         val moov = findMoov(src, fileSize)
-        if (moov == null) emptyList() else {
-            val nero = neroChapters(moov)
-            if (nero.size > 1) nero else quickTimeChapters(moov, src, fileSize)
-        }
+        if (moov == null) emptyList() else chapters(moov, src, fileSize)
     } catch (e: Exception) {
         emptyList()
+    }
+
+    /** Title, author, duration, chapters and cover art in one pass over the moov box. */
+    fun readInfo(src: ByteSource, fileSize: Long): Mp4Info? {
+        val moov = findMoov(src, fileSize) ?: return null
+        val root = Box("moov", 0, moov.size)
+        val tags = try { tags(moov, root) } catch (_: Exception) { emptyMap() }
+        val chapters = try { chapters(moov, src, fileSize) } catch (_: Exception) { emptyList() }
+        return Mp4Info(
+            title = tags["©nam"]?.let { String(it, Charsets.UTF_8).trim() }?.ifBlank { null },
+            artist = (tags["©ART"] ?: tags["aART"] ?: tags["©wrt"])
+                ?.let { String(it, Charsets.UTF_8).trim() }?.ifBlank { null },
+            album = tags["©alb"]?.let { String(it, Charsets.UTF_8).trim() }?.ifBlank { null },
+            durationMs = try { duration(moov, root) } catch (_: Exception) { 0L },
+            chapters = chapters,
+            cover = tags["covr"],
+        )
+    }
+
+    private fun chapters(moov: ByteArray, src: ByteSource, fileSize: Long): List<Chapter> {
+        val nero = neroChapters(moov)
+        return if (nero.size > 1) nero else quickTimeChapters(moov, src, fileSize)
+    }
+
+    private fun duration(m: ByteArray, root: Box): Long {
+        val mvhd = child(m, root, "mvhd") ?: return 0
+        val v1 = m[mvhd.start].toInt() == 1
+        val timescale = u32(m, mvhd.start + if (v1) 20 else 12)
+        val duration = if (v1) u64(m, mvhd.start + 24) else u32(m, mvhd.start + 16)
+        return if (timescale > 0) duration * 1000 / timescale else 0
+    }
+
+    /** iTunes-style tags from moov/udta/meta/ilst: name -> raw data payload. */
+    private fun tags(m: ByteArray, root: Box): Map<String, ByteArray> {
+        val meta = path(m, root, "udta", "meta") ?: return emptyMap()
+        // ISO "meta" is a full box (4 bytes version/flags before its children); QuickTime's is not.
+        val childrenStart = if (fourcc(m, meta.start + 4) == "hdlr") meta.start + 4 else meta.start
+        val ilst = children(m, childrenStart, meta.end).firstOrNull { it.type == "ilst" } ?: return emptyMap()
+        val out = HashMap<String, ByteArray>()
+        for (item in children(m, ilst.start, ilst.end)) {
+            val data = children(m, item.start, item.end).firstOrNull { it.type == "data" } ?: continue
+            // data payload: 4 bytes type indicator + 4 bytes locale, then the value
+            if (data.end - data.start <= 8) continue
+            out.putIfAbsent(item.type, m.copyOfRange(data.start + 8, data.end))
+        }
+        return out
     }
 
     // ------------------------------------------------------------------ boxes

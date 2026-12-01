@@ -78,23 +78,43 @@ fun formatDuration(ms: Long): String {
     else String.format(Locale.US, "%d:%02d", m, s)
 }
 
-/** Sorts "Chapter 2" before "Chapter 10" — important for audiobook chapters. */
+/**
+ * Sorts "Chapter 2" before "Chapter 10" — important for audiobook chapters.
+ * Allocation-free, so sorting thousands of books stays fast.
+ */
 object NaturalOrder : Comparator<String> {
-    private val chunk = Regex("\\d+|\\D+")
     override fun compare(a: String, b: String): Int {
-        val ca = chunk.findAll(a.lowercase(Locale.US)).map { it.value }.toList()
-        val cb = chunk.findAll(b.lowercase(Locale.US)).map { it.value }.toList()
-        for (i in 0 until minOf(ca.size, cb.size)) {
-            val x = ca[i]
-            val y = cb[i]
-            val cmp = if (x[0].isDigit() && y[0].isDigit()) {
-                val nx = x.trimStart('0')
-                val ny = y.trimStart('0')
-                if (nx.length != ny.length) nx.length - ny.length else nx.compareTo(ny)
-            } else x.compareTo(y)
-            if (cmp != 0) return cmp
+        var i = 0
+        var j = 0
+        while (i < a.length && j < b.length) {
+            val ca = a[i]
+            val cb = b[j]
+            if (ca.isDigit() && cb.isDigit()) {
+                var si = i
+                while (si < a.length && a[si] == '0') si++
+                var sj = j
+                while (sj < b.length && b[sj] == '0') sj++
+                var ei = si
+                while (ei < a.length && a[ei].isDigit()) ei++
+                var ej = sj
+                while (ej < b.length && b[ej].isDigit()) ej++
+                val lenA = ei - si
+                val lenB = ej - sj
+                if (lenA != lenB) return lenA - lenB
+                for (k in 0 until lenA) {
+                    val d = a[si + k] - b[sj + k]
+                    if (d != 0) return d
+                }
+                i = ei
+                j = ej
+            } else {
+                val d = ca.lowercaseChar() - cb.lowercaseChar()
+                if (d != 0) return d
+                i++
+                j++
+            }
         }
-        return ca.size - cb.size
+        return (a.length - i) - (b.length - j)
     }
 }
 

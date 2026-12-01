@@ -7,6 +7,7 @@ on:
       - "**.md"
       - ".github/smoke-test.sh"
       - ".github/make-test-audiobooks.sh"
+      - ".github/seed.py"
       - ".github/workflows/smoke-test.yml"
       - "app/src/test/**"
   workflow_dispatch:

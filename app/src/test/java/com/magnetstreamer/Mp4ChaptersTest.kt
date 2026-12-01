@@ -54,4 +54,31 @@ class Mp4ChaptersTest {
     fun fileWithoutChaptersGivesEmptyList() {
         assertEquals(emptyList<Chapter>(), chaptersOf("nochapters.m4a"))
     }
+
+    @Test
+    fun readsTitleAuthorDurationAndCover() {
+        assumeTrue("TEST_MEDIA_DIR not set", dir != null)
+        val file = File(dir, "book.m4b")
+        RandomAccessFile(file, "r").use { raf ->
+            val source = ByteSource { pos, len ->
+                ByteArray(len).also { raf.seek(pos); raf.readFully(it) }
+            }
+            val info = Mp4Chapters.readInfo(source, file.length())!!
+            println("info: title=${info.title} artist=${info.artist} duration=${info.durationMs} cover=${info.cover?.size}")
+            assertEquals("Test Book", info.title)
+            assertEquals("Test Author", info.artist)
+            assertEquals(20_000.0, info.durationMs.toDouble(), 200.0)
+            assertEquals(expectedTitles, info.chapters.map { it.title })
+            val cover = info.cover!!
+            // JPEG magic bytes
+            assertEquals(0xFF.toByte(), cover[0])
+            assertEquals(0xD8.toByte(), cover[1])
+        }
+    }
+
+    @Test
+    fun naturalOrderSortsNumbersByValue() {
+        val sorted = listOf("Part 10", "part 2", "Part 1", "Глава 11", "Глава 9").sortedWith(NaturalOrder)
+        assertEquals(listOf("Part 1", "part 2", "Part 10", "Глава 9", "Глава 11"), sorted)
+    }
 }

@@ -1,0 +1,1003 @@
+@file:OptIn(ExperimentalMaterial3Api::class)
+
+package com.magnetstreamer
+
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.media3.common.C
+import androidx.media3.common.Player
+import kotlinx.coroutines.delay
+import java.util.Locale
+
+// ====================================================================== player state
+
+@Stable
+class PlayerUi {
+    var mediaId by mutableStateOf<String?>(null)
+    var isPlaying by mutableStateOf(false)
+    var buffering by mutableStateOf(false)
+    var positionMs by mutableLongStateOf(0L)
+    var durationMs by mutableLongStateOf(0L)
+    var speed by mutableFloatStateOf(1f)
+    var itemIndex by mutableIntStateOf(0)
+    var itemCount by mutableIntStateOf(0)
+}
+
+@Composable
+fun rememberPlayerUi(player: Player?): PlayerUi {
+    val ui = remember { PlayerUi() }
+    DisposableEffect(player) {
+        fun update() {
+            if (player == null) {
+                ui.mediaId = null
+                ui.itemCount = 0
+                return
+            }
+            ui.mediaId = player.currentMediaItem?.mediaId
+            ui.isPlaying = player.isPlaying
+            ui.buffering = player.playbackState == Player.STATE_BUFFERING
+            ui.positionMs = player.currentPosition
+            ui.durationMs = player.duration.takeIf { it != C.TIME_UNSET } ?: 0L
+            ui.speed = player.playbackParameters.speed
+            ui.itemIndex = player.currentMediaItemIndex
+            ui.itemCount = player.mediaItemCount
+        }
+        update()
+        val listener = object : Player.Listener {
+            override fun onEvents(p: Player, events: Player.Events) = update()
+        }
+        player?.addListener(listener)
+        onDispose { player?.removeListener(listener) }
+    }
+    LaunchedEffect(player) {
+        while (true) {
+            if (player != null) {
+                ui.positionMs = player.currentPosition
+                ui.durationMs = player.duration.takeIf { it != C.TIME_UNSET } ?: 0L
+            }
+            delay(500)
+        }
+    }
+    return ui
+}
+
+private fun nowPlayingBook(vm: MainViewModel, ui: PlayerUi): Book? {
+    if (!vm.booksLoaded || ui.itemCount == 0) return null
+    val (h, index) = PlaybackService.parseMediaId(ui.mediaId) ?: return null
+    return if (h == vm.hash) vm.bookOfFile(index) else null
+}
+
+// ====================================================================== root
+
+@Composable
+fun AppRoot(vm: MainViewModel, player: Player?) {
+    val context = LocalContext.current
+    val ui = rememberPlayerUi(player)
+    val nowBook = nowPlayingBook(vm, ui)
+
+    LaunchedEffect(vm.message) {
+        vm.message?.let {
+            Toast.makeText(context, it, Toast.LENGTH_LONG).show()
+            vm.message = null
+        }
+    }
+    LaunchedEffect(ui.mediaId, ui.isPlaying) { vm.refreshPositions() }
+    BackHandler(enabled = vm.stack.size > 1) { vm.back() }
+
+    AnimatedContent(
+        targetState = vm.screen,
+        transitionSpec = { fadeIn() togetherWith fadeOut() },
+        label = "screen",
+    ) { screen ->
+        when (screen) {
+            Screen.Libraries -> LibrariesScreen(vm, player)
+            Screen.Library -> LibraryScreen(vm, player, ui, nowBook)
+            is Screen.BookDetail -> {
+                val book = vm.book(screen.bookId)
+                if (book != null) BookScreen(vm, book, player, ui, nowBook)
+                else LaunchedEffect(Unit) { vm.back() }
+            }
+            Screen.Player -> {
+                if (nowBook != null && player != null) PlayerScreen(vm, nowBook, player, ui)
+                else LaunchedEffect(Unit) { vm.back() }
+            }
+        }
+    }
+}
+
+// ====================================================================== shared pieces
+
+@Composable
+fun BookCover(vm: MainViewModel, book: Book, modifier: Modifier = Modifier, corner: Dp = 10.dp) {
+    val context = LocalContext.current
+    val hash = vm.hash ?: return
+    var image by remember(hash, book.id) { mutableStateOf(Covers.cached(hash, book.id)) }
+    LaunchedEffect(hash, book.id, vm.coversOnMobile) {
+        if (image == null) image = Covers.load(context, hash, book)
+    }
+    val title = vm.titleOf(book)
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(corner))
+            .background(placeholderColor(title)),
+        contentAlignment = Alignment.Center,
+    ) {
+        val bitmap = image
+        if (bitmap != null) {
+            Image(bitmap, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+        } else {
+            Text(
+                initials(title),
+                color = Color.White.copy(alpha = 0.92f),
+                fontWeight = FontWeight.Bold,
+                fontSize = 22.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(8.dp),
+            )
+        }
+    }
+}
+
+private fun placeholderColor(title: String): Color {
+    val hue = ((title.hashCode() and 0x7fffffff) % 360).toFloat()
+    return Color.hsv(hue, 0.45f, 0.42f)
+}
+
+private fun initials(title: String): String =
+    title.split(' ', '-', '_', '.').filter { it.isNotBlank() && it[0].isLetterOrDigit() }
+        .take(2).joinToString("") { it.take(1).uppercase() }.ifEmpty { "♪" }
+
+private fun speedLabel(speed: Float) =
+    String.format(Locale.US, "%.2f", speed).trimEnd('0').trimEnd('.') + "×"
+
+@Composable
+private fun IconWithLabel(icon: ImageVector, label: String, size: Dp = 32.dp) {
+    Box(contentAlignment = Alignment.Center) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(size))
+        Text(label, fontSize = 8.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 3.dp))
+    }
+}
+
+/** Chapter / part the player is in, for single-file books with chapters or multi-file books. */
+private class Position(
+    val label: String?, // chapter or part title
+    val index: Int, // chapter or part index
+    val count: Int,
+    val segmentStart: Long, // ms within the current file
+    val segmentEnd: Long,
+)
+
+private fun positionIn(vm: MainViewModel, book: Book, ui: PlayerUi): Position {
+    val chapters = if (book.files.size == 1) vm.meta[book.id]?.chapters.orEmpty() else emptyList()
+    if (chapters.size > 1) {
+        val i = chapters.indexOfLast { it.startMs <= ui.positionMs + 500 }.coerceAtLeast(0)
+        val end = chapters.getOrNull(i + 1)?.startMs ?: ui.durationMs
+        return Position(chapters[i].title, i, chapters.size, chapters[i].startMs, maxOf(end, chapters[i].startMs + 1))
+    }
+    if (book.files.size > 1) {
+        val f = book.files.getOrNull(ui.itemIndex)
+        return Position(f?.name?.substringBeforeLast('.'), ui.itemIndex, book.files.size, 0L, maxOf(ui.durationMs, 1L))
+    }
+    return Position(null, 0, 1, 0L, maxOf(ui.durationMs, 1L))
+}
+
+// ====================================================================== mini player
+
+@Composable
+fun MiniPlayer(vm: MainViewModel, player: Player?, ui: PlayerUi, book: Book?) {
+    if (book == null || player == null) return
+    val pos = positionIn(vm, book, ui)
+    Surface(
+        tonalElevation = 6.dp,
+        shadowElevation = 8.dp,
+        modifier = Modifier.fillMaxWidth().clickable { vm.navigate(Screen.Player) },
+    ) {
+        Column(Modifier.windowInsetsPadding(WindowInsets.navigationBars)) {
+            LinearProgressIndicator(
+                progress = { if (ui.durationMs > 0) ui.positionMs.toFloat() / ui.durationMs else 0f },
+                modifier = Modifier.fillMaxWidth().height(2.dp),
+            )
+            Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                BookCover(vm, book, Modifier.size(48.dp), corner = 6.dp)
+                Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                    Text(vm.titleOf(book), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        pos.label ?: vm.authorOf(book) ?: formatDuration(ui.positionMs),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                IconButton(onClick = { player.seekBack() }) { IconWithLabel(AppIcons.Replay, "30", 26.dp) }
+                IconButton(onClick = { if (ui.isPlaying) player.pause() else player.play() }) {
+                    if (ui.buffering && ui.isPlaying.not()) CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                    else Icon(if (ui.isPlaying) AppIcons.Pause else AppIcons.Play, "Play/pause", Modifier.size(30.dp))
+                }
+            }
+        }
+    }
+}
+
+// ====================================================================== libraries
+
+@Composable
+fun LibrariesScreen(vm: MainViewModel, player: Player?) {
+    var input by rememberSaveable { mutableStateOf("") }
+    var confirmRemove by remember { mutableStateOf<LibraryRef?>(null) }
+    val clipboard = LocalClipboardManager.current
+
+    Scaffold(topBar = { TopAppBar(title = { Text("Libraries") }) }) { padding ->
+        LazyColumn(Modifier.padding(padding).fillMaxSize(), contentPadding = PaddingValues(16.dp)) {
+            item {
+                Text("Open an audiobook library", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Paste the magnet link of a torrent with audiobooks. Books stream as you listen; " +
+                        "download the ones you want offline.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp, bottom = 12.dp),
+                )
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    label = { Text("Magnet link") },
+                    placeholder = { Text("magnet:?xt=urn:btih:…") },
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+                    OutlinedButton(onClick = {
+                        val text = clipboard.getText()?.text.orEmpty().trim()
+                        if (text.isNotEmpty()) input = text
+                    }) { Text("Paste") }
+                    Button(onClick = { vm.openLibrary(input) }, enabled = input.isNotBlank()) { Text("Open") }
+                }
+            }
+            if (vm.libraries.isNotEmpty()) {
+                item {
+                    Text(
+                        "Your libraries",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.padding(top = 28.dp, bottom = 4.dp),
+                    )
+                }
+                items(vm.libraries, key = { it.hash }) { ref ->
+                    ListItem(
+                        leadingContent = { Icon(AppIcons.Library, null) },
+                        headlineContent = { Text(ref.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                        supportingContent = {
+                            Text(if (ref.hash == vm.hash) "Open now" else ref.hash.take(12) + "…")
+                        },
+                        trailingContent = {
+                            IconButton(onClick = { confirmRemove = ref }) { Icon(Icons.Default.Delete, "Remove") }
+                        },
+                        modifier = Modifier.clickable { vm.openLibrary(ref.magnet) },
+                    )
+                }
+            }
+            item {
+                Text(
+                    "Only stream content you have the right to access.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 24.dp),
+                )
+            }
+        }
+    }
+
+    confirmRemove?.let { ref ->
+        AlertDialog(
+            onDismissRequest = { confirmRemove = null },
+            title = { Text("Remove library?") },
+            text = { Text("\"${ref.name}\" will be removed with its downloads, cache and listening progress.") },
+            confirmButton = {
+                TextButton(onClick = { vm.removeLibrary(ref, player); confirmRemove = null }) { Text("Remove") }
+            },
+            dismissButton = { TextButton(onClick = { confirmRemove = null }) { Text("Cancel") } },
+        )
+    }
+}
+
+// ====================================================================== library grid
+
+@Composable
+fun LibraryScreen(vm: MainViewModel, player: Player?, ui: PlayerUi, nowBook: Book?) {
+    var searching by rememberSaveable { mutableStateOf(false) }
+    var menu by remember { mutableStateOf(false) }
+    val visible by remember { derivedStateOf { vm.visibleBooks() } }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    if (searching) {
+                        TextField(
+                            value = vm.query,
+                            onValueChange = { vm.query = it },
+                            placeholder = { Text("Title or author") },
+                            singleLine = true,
+                            colors = TextFieldDefaults.colors(
+                                focusedContainerColor = Color.Transparent,
+                                unfocusedContainerColor = Color.Transparent,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        Column {
+                            Text(vm.libraryName, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                libraryStatus(vm),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    IconButton(onClick = {
+                        searching = !searching
+                        if (!searching) vm.query = ""
+                    }) { Icon(if (searching) Icons.Default.Close else Icons.Default.Search, "Search") }
+                    Box {
+                        IconButton(onClick = { menu = true; vm.refreshStorage() }) { Icon(Icons.Default.MoreVert, "Menu") }
+                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            DropdownMenuItem(text = { Text("Libraries") }, onClick = { menu = false; vm.showLibraries() })
+                            DropdownMenuItem(
+                                text = { Text((if (vm.coversOnMobile) "✓ " else "") + "Load covers on mobile data") },
+                                onClick = { vm.setCoversOnMobile(!vm.coversOnMobile); menu = false },
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Column {
+                                        Text("Clear streaming cache")
+                                        Text(
+                                            "${formatBytes(vm.storage.second)} · downloads (${formatBytes(vm.storage.first)}) are kept",
+                                            style = MaterialTheme.typography.bodySmall,
+                                        )
+                                    }
+                                },
+                                onClick = { menu = false; vm.clearCache() },
+                            )
+                        }
+                    }
+                },
+            )
+        },
+        bottomBar = { MiniPlayer(vm, player, ui, nowBook) },
+    ) { padding ->
+        if (!vm.booksLoaded) {
+            LoadingLibrary(vm, Modifier.padding(padding))
+            return@Scaffold
+        }
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(minSize = 104.dp),
+            contentPadding = PaddingValues(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            modifier = Modifier.padding(padding).fillMaxSize(),
+        ) {
+            val continueBooks = vm.continueListening()
+            if (continueBooks.isNotEmpty() && vm.query.isBlank() && !vm.downloadedOnly) {
+                item(span = { GridItemSpan(maxLineSpan) }, key = "continue") {
+                    ContinueListening(vm, continueBooks, player)
+                }
+            }
+            item(span = { GridItemSpan(maxLineSpan) }, key = "filters") {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = !vm.downloadedOnly,
+                        onClick = { vm.downloadedOnly = false },
+                        label = { Text("All books · ${vm.books.size}") },
+                    )
+                    FilterChip(
+                        selected = vm.downloadedOnly,
+                        onClick = { vm.downloadedOnly = true },
+                        label = { Text("Downloaded · ${vm.books.count { vm.isOffline(it) }}") },
+                    )
+                }
+            }
+            items(visible, key = { it.id }) { book ->
+                BookTile(vm, book) { vm.navigate(Screen.BookDetail(book.id)) }
+            }
+            if (visible.isEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }, key = "empty") {
+                    Text(
+                        if (vm.downloadedOnly) "No downloaded books yet. Open a book and tap Download."
+                        else "No books match.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(24.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun libraryStatus(vm: MainViewModel): String {
+    val s = vm.snapshot ?: return "Connecting…"
+    val books = if (vm.booksLoaded) "${vm.books.size} books · " else ""
+    val speed = if (s.downloadRate > 0) "↓ ${formatBytes(s.downloadRate.toLong())}/s · " else ""
+    return "$books$speed${s.peers} peers"
+}
+
+@Composable
+private fun LoadingLibrary(vm: MainViewModel, modifier: Modifier) {
+    val s = vm.snapshot
+    Column(
+        modifier = modifier.fillMaxSize().padding(32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        CircularProgressIndicator()
+        Spacer(Modifier.height(20.dp))
+        Text("Getting the book list from peers…", style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "The first time can take a minute or two for big libraries. After that it opens instantly, even offline." +
+                (s?.let { "\n\n${it.peers} peers · ${it.dhtNodes} DHT nodes" } ?: ""),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
+private fun BookTile(vm: MainViewModel, book: Book, onClick: () -> Unit) {
+    val listened = vm.listened(book)
+    val offline = vm.isOffline(book)
+    Column(Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClick = onClick)) {
+        Box {
+            BookCover(vm, book, Modifier.fillMaxWidth().aspectRatio(1f))
+            if (offline) {
+                val done = vm.downloaded(book)
+                Box(
+                    Modifier.align(Alignment.TopEnd).padding(6.dp).size(24.dp)
+                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.85f), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (done >= 0.999f) {
+                        Icon(AppIcons.Downloaded, "Downloaded", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
+                    } else {
+                        CircularProgressIndicator(progress = { done }, modifier = Modifier.size(18.dp), strokeWidth = 2.5.dp)
+                    }
+                }
+            }
+            if (listened > 0f) {
+                LinearProgressIndicator(
+                    progress = { listened },
+                    modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(3.dp),
+                )
+            }
+        }
+        Text(
+            vm.titleOf(book),
+            style = MaterialTheme.typography.labelLarge,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 6.dp, start = 2.dp, end = 2.dp),
+        )
+        vm.authorOf(book)?.let {
+            Text(
+                it,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 2.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ContinueListening(vm: MainViewModel, books: List<Book>, player: Player?) {
+    Column {
+        Text("Continue listening", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(bottom = 8.dp))
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            items(books, key = { it.id }) { book ->
+                Column(
+                    Modifier.width(132.dp).clip(RoundedCornerShape(10.dp)).clickable {
+                        vm.play(player, book)
+                        vm.navigate(Screen.Player)
+                    },
+                ) {
+                    Box {
+                        BookCover(vm, book, Modifier.size(132.dp))
+                        Box(
+                            Modifier.align(Alignment.Center).size(44.dp)
+                                .background(Color.Black.copy(alpha = 0.45f), CircleShape),
+                            contentAlignment = Alignment.Center,
+                        ) { Icon(AppIcons.Play, "Play", tint = Color.White, modifier = Modifier.size(28.dp)) }
+                    }
+                    LinearProgressIndicator(
+                        progress = { vm.listened(book) },
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp).height(3.dp),
+                    )
+                    Text(
+                        vm.titleOf(book),
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+    }
+}
+
+// ====================================================================== book page
+
+@Composable
+fun BookScreen(vm: MainViewModel, book: Book, player: Player?, ui: PlayerUi, nowBook: Book?) {
+    LaunchedEffect(book.id) { vm.loadBookMeta(book) }
+    val meta = vm.meta[book.id]
+    val isMp4 = Media.ext(book.files.first().name) in Media.mp4Family
+    val playingThis = nowBook?.id == book.id
+    val resume = vm.resumePoint(book)
+    val offline = vm.isOffline(book)
+    val downloaded = vm.downloaded(book)
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {},
+                navigationIcon = {
+                    IconButton(onClick = { vm.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+                },
+            )
+        },
+        bottomBar = { MiniPlayer(vm, player, ui, nowBook) },
+    ) { padding ->
+        LazyColumn(Modifier.padding(padding).fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+            item {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    BookCover(vm, book, Modifier.widthIn(max = 260.dp).fillMaxWidth(0.7f).aspectRatio(1f), corner = 14.dp)
+                    Spacer(Modifier.height(20.dp))
+                    Text(vm.titleOf(book), style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
+                    vm.authorOf(book)?.let {
+                        Text(it, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary, textAlign = TextAlign.Center)
+                    }
+                    val facts = listOfNotNull(
+                        meta?.durationMs?.takeIf { it > 0 }?.let { durationText(it) },
+                        formatBytes(book.size),
+                        meta?.chapters?.size?.takeIf { it > 1 }?.let { "$it chapters" },
+                        book.files.size.takeIf { it > 1 }?.let { "$it parts" },
+                    )
+                    Text(
+                        facts.joinToString(" · "),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
+            }
+
+            item {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 20.dp),
+                ) {
+                    Button(
+                        onClick = {
+                            if (playingThis && player != null) {
+                                if (!ui.isPlaying) player.play()
+                            } else vm.play(player, book)
+                            vm.navigate(Screen.Player)
+                        },
+                        modifier = Modifier.weight(1f).height(52.dp),
+                    ) {
+                        Icon(AppIcons.Play, null)
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            when {
+                                playingThis -> "Now playing"
+                                resume != null -> "Resume"
+                                else -> "Play"
+                            },
+                        )
+                    }
+                    OutlinedButton(onClick = { vm.toggleOffline(book) }, modifier = Modifier.weight(1f).height(52.dp)) {
+                        when {
+                            offline && downloaded >= 0.999f -> {
+                                Icon(AppIcons.Downloaded, null, tint = MaterialTheme.colorScheme.primary)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Downloaded")
+                            }
+                            offline -> {
+                                CircularProgressIndicator(progress = { downloaded }, modifier = Modifier.size(20.dp), strokeWidth = 2.5.dp)
+                                Spacer(Modifier.width(8.dp))
+                                Text("${(downloaded * 100).toInt()}%")
+                            }
+                            else -> {
+                                Icon(AppIcons.Download, null)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Download")
+                            }
+                        }
+                    }
+                }
+                if (resume != null && !playingThis) {
+                    Text(
+                        "Stopped at ${formatDuration(resume.positionMs)}" +
+                            (if (book.files.size > 1) " in part ${book.fileIndices.indexOf(resume.fileIndex) + 1}" else ""),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 24.dp),
+                    )
+                }
+                if (offline && downloaded < 0.999f) {
+                    Text(
+                        "Downloading for offline listening… tap again to cancel.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp),
+                    )
+                }
+            }
+
+            val chapters = meta?.chapters.orEmpty()
+            when {
+                book.files.size > 1 -> {
+                    item { SectionTitle("Parts") }
+                    itemsIndexed(book.files, key = { _, f -> f.index }) { i, f ->
+                        val current = playingThis && ui.itemIndex == i
+                        ChapterRow(i + 1, f.name.substringBeforeLast('.'), formatBytes(f.size), current) {
+                            vm.play(player, book, fileIndex = f.index, positionMs = 0L)
+                        }
+                    }
+                }
+                chapters.size > 1 -> {
+                    item { SectionTitle("Chapters") }
+                    val currentChapter = if (playingThis) chapters.indexOfLast { it.startMs <= ui.positionMs + 500 } else -1
+                    itemsIndexed(chapters) { i, c ->
+                        ChapterRow(i + 1, c.title, formatDuration(c.startMs), i == currentChapter) {
+                            vm.play(player, book, fileIndex = book.files.first().index, positionMs = c.startMs)
+                        }
+                    }
+                }
+                isMp4 && meta == null -> item {
+                    Row(Modifier.padding(24.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Text("Reading chapters…", style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun durationText(ms: Long): String {
+    val m = ms / 60_000
+    return if (m >= 60) "${m / 60} h ${m % 60} min" else "$m min"
+}
+
+@Composable
+private fun SectionTitle(text: String) {
+    Text(text, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp))
+}
+
+@Composable
+private fun ChapterRow(number: Int, title: String, trailing: String, current: Boolean, onClick: () -> Unit) {
+    ListItem(
+        leadingContent = {
+            Text(
+                if (current) "▶" else "$number",
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.width(28.dp),
+            )
+        },
+        headlineContent = {
+            Text(
+                title,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                fontWeight = if (current) FontWeight.Bold else null,
+                color = if (current) MaterialTheme.colorScheme.primary else Color.Unspecified,
+            )
+        },
+        trailingContent = { Text(trailing, style = MaterialTheme.typography.bodySmall) },
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+        modifier = Modifier.clickable(onClick = onClick).padding(horizontal = 8.dp),
+    )
+}
+
+// ====================================================================== full player
+
+@Composable
+fun PlayerScreen(vm: MainViewModel, book: Book, player: Player, ui: PlayerUi) {
+    LaunchedEffect(book.id) { vm.loadBookMeta(book) }
+    val pos = positionIn(vm, book, ui)
+    val chapters = if (book.files.size == 1) vm.meta[book.id]?.chapters.orEmpty() else emptyList()
+    var dragging by remember { mutableStateOf<Float?>(null) }
+    var speedMenu by remember { mutableStateOf(false) }
+    var sleepMenu by remember { mutableStateOf(false) }
+    var showChapters by remember { mutableStateOf(false) }
+
+    fun previous() {
+        when {
+            chapters.size > 1 -> {
+                val restart = ui.positionMs - pos.segmentStart > 3_000 || pos.index == 0
+                player.seekTo(if (restart) pos.segmentStart else chapters[pos.index - 1].startMs)
+            }
+            else -> player.seekToPrevious()
+        }
+    }
+
+    fun next() {
+        when {
+            chapters.size > 1 -> chapters.getOrNull(pos.index + 1)?.let { player.seekTo(it.startMs) }
+            else -> player.seekToNext()
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(
+                        "Now playing",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                },
+                navigationIcon = { IconButton(onClick = { vm.back() }) { Icon(AppIcons.ExpandMore, "Close") } },
+                actions = {
+                    TextButton(onClick = { vm.navigate(Screen.BookDetail(book.id)) }) { Text("Book") }
+                },
+            )
+        },
+    ) { padding ->
+        Column(
+            Modifier.padding(padding).fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Spacer(Modifier.height(8.dp))
+            BookCover(vm, book, Modifier.widthIn(max = 340.dp).fillMaxWidth().aspectRatio(1f), corner = 18.dp)
+            Spacer(Modifier.height(24.dp))
+            Text(
+                vm.titleOf(book),
+                style = MaterialTheme.typography.titleLarge,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                listOfNotNull(pos.label, vm.authorOf(book).takeIf { pos.label == null }).joinToString(" · "),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.primary,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+
+            Spacer(Modifier.height(16.dp))
+            val segmentLength = (pos.segmentEnd - pos.segmentStart).toFloat()
+            val inSegment = (ui.positionMs - pos.segmentStart).coerceIn(0L, pos.segmentEnd - pos.segmentStart).toFloat()
+            Slider(
+                value = dragging ?: inSegment,
+                onValueChange = { dragging = it },
+                onValueChangeFinished = {
+                    dragging?.let { player.seekTo(pos.segmentStart + it.toLong()) }
+                    dragging = null
+                },
+                valueRange = 0f..maxOf(segmentLength, 1f),
+            )
+            Row(Modifier.fillMaxWidth()) {
+                Text(formatDuration((dragging ?: inSegment).toLong()), style = MaterialTheme.typography.labelSmall)
+                Spacer(Modifier.weight(1f))
+                if (pos.count > 1) {
+                    Text(
+                        "${if (chapters.size > 1) "Chapter" else "Part"} ${pos.index + 1} of ${pos.count}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.weight(1f))
+                }
+                Text(
+                    "-" + formatDuration(((segmentLength - (dragging ?: inSegment)) / maxOf(ui.speed, 0.1f)).toLong()),
+                    style = MaterialTheme.typography.labelSmall,
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = { previous() }) { Icon(AppIcons.SkipPrevious, "Previous", Modifier.size(32.dp)) }
+                IconButton(onClick = { player.seekBack() }, modifier = Modifier.size(56.dp)) { IconWithLabel(AppIcons.Replay, "30", 38.dp) }
+                FilledIconButton(
+                    onClick = { if (ui.isPlaying) player.pause() else player.play() },
+                    modifier = Modifier.size(76.dp),
+                    colors = IconButtonDefaults.filledIconButtonColors(),
+                ) {
+                    if (ui.buffering && !ui.isPlaying) {
+                        CircularProgressIndicator(Modifier.size(32.dp), color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 3.dp)
+                    } else {
+                        Icon(if (ui.isPlaying) AppIcons.Pause else AppIcons.Play, "Play/pause", Modifier.size(42.dp))
+                    }
+                }
+                IconButton(onClick = { player.seekForward() }, modifier = Modifier.size(56.dp)) { IconWithLabel(AppIcons.Forward, "30", 38.dp) }
+                IconButton(onClick = { next() }) { Icon(AppIcons.SkipNext, "Next", Modifier.size(32.dp)) }
+            }
+            if (ui.buffering) {
+                Text(
+                    "Buffering… ${vm.snapshot?.let { "↓ ${formatBytes(it.downloadRate.toLong())}/s · ${it.peers} peers" } ?: ""}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                Box {
+                    TextButton(onClick = { speedMenu = true }) {
+                        Icon(AppIcons.Speed, null, Modifier.size(20.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(speedLabel(ui.speed))
+                    }
+                    DropdownMenu(expanded = speedMenu, onDismissRequest = { speedMenu = false }) {
+                        listOf(0.75f, 1f, 1.1f, 1.25f, 1.5f, 1.75f, 2f, 2.5f).forEach { s ->
+                            DropdownMenuItem(
+                                text = { Text((if (s == ui.speed) "✓ " else "") + speedLabel(s)) },
+                                onClick = { player.setPlaybackSpeed(s); speedMenu = false },
+                            )
+                        }
+                    }
+                }
+                Box {
+                    val remaining = SleepTimer.remainingMs()
+                    TextButton(onClick = { sleepMenu = true }) {
+                        Icon(AppIcons.Timer, null, Modifier.size(20.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (remaining > 0) formatDuration(remaining) else "Sleep")
+                    }
+                    DropdownMenu(expanded = sleepMenu, onDismissRequest = { sleepMenu = false }) {
+                        listOf(0, 5, 10, 15, 30, 45, 60, 90).forEach { m ->
+                            DropdownMenuItem(
+                                text = { Text(if (m == 0) "Off" else "$m minutes") },
+                                onClick = { SleepTimer.set(m); sleepMenu = false },
+                            )
+                        }
+                    }
+                }
+                if (pos.count > 1) {
+                    TextButton(onClick = { showChapters = true }) {
+                        Icon(AppIcons.Chapters, null, Modifier.size(20.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (chapters.size > 1) "Chapters" else "Parts")
+                    }
+                }
+            }
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+
+    if (showChapters) {
+        ModalBottomSheet(onDismissRequest = { showChapters = false }) {
+            LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(bottom = 24.dp)) {
+                if (chapters.size > 1) {
+                    itemsIndexed(chapters) { i, c ->
+                        ChapterRow(i + 1, c.title, formatDuration(c.startMs), i == pos.index) {
+                            player.seekTo(c.startMs)
+                            player.play()
+                            showChapters = false
+                        }
+                    }
+                } else {
+                    itemsIndexed(book.files) { i, f ->
+                        ChapterRow(i + 1, f.name.substringBeforeLast('.'), formatBytes(f.size), i == pos.index) {
+                            player.seekTo(i, 0L)
+                            player.play()
+                            showChapters = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

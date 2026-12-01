@@ -1,16 +1,22 @@
 name: Smoke test (emulator)
 
-# Manual only: boots an Android emulator, opens a Creative Commons test torrent,
-# streams it, and uploads screenshots + logcat.
+# Manual only: generates a small test audiobook library, seeds it locally, and drives the
+# app in an Android emulator against it. Uploads screenshots + logcat.
 on:
   workflow_dispatch:
 
 jobs:
   smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+
+      - name: Free disk space for the emulator
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/share/swift || true
+          df -h /
 
       - uses: actions/setup-java@v6
         with:
@@ -21,13 +27,23 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      - name: Generate test audiobooks (ffmpeg)
+      - name: Install ffmpeg + libtorrent (seeder)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg python3-libtorrent
+
+      - name: Generate test audiobooks
         run: bash .github/make-test-audiobooks.sh "$RUNNER_TEMP/test-media"
 
       - name: Unit tests + build APK
         env:
           TEST_MEDIA_DIR: ${{ runner.temp }}/test-media
         run: gradle testReleaseUnitTest assembleRelease -PwithX86
+
+      - name: Start local seeder
+        run: |
+          nohup python3 .github/seed.py "$RUNNER_TEMP/test-media/TestLibrary" "$RUNNER_TEMP/magnet.txt" > "$RUNNER_TEMP/seeder.log" 2>&1 &
+          echo "SEEDER_PID=$!" >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do [ -s "$RUNNER_TEMP/magnet.txt" ] && break; sleep 1; done
+          cat "$RUNNER_TEMP/seeder.log"; cat "$RUNNER_TEMP/magnet.txt"
 
       - name: Enable KVM
         run: |
@@ -41,8 +57,13 @@ jobs:
           api-level: 34
           arch: x86_64
           target: google_apis
+          disk-size: 3000M
           disable-animations: true
-          script: bash .github/smoke-test.sh
+          script: bash .github/smoke-test.sh "$RUNNER_TEMP/magnet.txt" "$SEEDER_PID"
+
+      - name: Seeder log
+        if: always()
+        run: cp "$RUNNER_TEMP/seeder.log" smoke/ 2>/dev/null; tail -20 "$RUNNER_TEMP/seeder.log" || true
 
       - name: Upload results
         if: always()

@@ -1,10 +1,8 @@
 package com.magnetstreamer
 
 import android.Manifest
-import android.app.Activity
 import android.content.ComponentName
 import android.content.Intent
-import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -23,11 +21,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
@@ -56,7 +52,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             AppTheme {
-                AppRoot(vm = vm, controller = controller, activity = this)
+                AppRoot(vm = vm, player = controller)
             }
         }
     }
@@ -66,13 +62,14 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
     }
 
+    /** A magnet link tapped in a browser or shared to the app opens it as a library. */
     private fun handleIntent(intent: Intent?) {
         val text = when (intent?.action) {
             Intent.ACTION_VIEW -> intent.dataString
             Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
             else -> null
         } ?: return
-        vm.open(text)
+        vm.openLibrary(text)
     }
 
     override fun onStart() {
@@ -84,11 +81,11 @@ class MainActivity : ComponentActivity() {
             { controller = runCatching { future.get() }.getOrNull() },
             ContextCompat.getMainExecutor(this),
         )
-        vm.refreshResume()
-        vm.refreshStorage()
+        vm.refreshPositions()
     }
 
     override fun onStop() {
+        vm.onBackground()
         controller = null
         controllerFuture?.let { MediaController.releaseFuture(it) }
         controllerFuture = null
@@ -96,27 +93,29 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private val DarkColors = darkColorScheme(
+    primary = Color(0xFFFFB86B),
+    onPrimary = Color(0xFF452400),
+    primaryContainer = Color(0xFF633F14),
+    secondary = Color(0xFFE2C0A4),
+    background = Color(0xFF15120F),
+    surface = Color(0xFF15120F),
+    surfaceVariant = Color(0xFF3A322B),
+)
+
+private val LightColors = lightColorScheme(
+    primary = Color(0xFF8A4F00),
+    secondary = Color(0xFF725A42),
+)
+
 @Composable
 fun AppTheme(content: @Composable () -> Unit) {
     val dark = isSystemInDarkTheme()
     val context = LocalContext.current
     val scheme = when {
         Build.VERSION.SDK_INT >= 31 -> if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        dark -> darkColorScheme()
-        else -> lightColorScheme()
+        dark -> DarkColors
+        else -> LightColors
     }
     MaterialTheme(colorScheme = scheme, content = content)
-}
-
-fun applyFullscreen(activity: Activity, on: Boolean) {
-    val window = activity.window
-    val insets = WindowCompat.getInsetsController(window, window.decorView)
-    if (on) {
-        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        insets.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        insets.hide(WindowInsetsCompat.Type.systemBars())
-    } else {
-        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        insets.show(WindowInsetsCompat.Type.systemBars())
-    }
 }

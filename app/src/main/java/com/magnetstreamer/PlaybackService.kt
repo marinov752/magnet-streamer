@@ -4,6 +4,7 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -18,6 +19,19 @@ import androidx.media3.session.MediaSessionService
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 
+/** Sleep timer shared between the UI and the playback service (same process). */
+object SleepTimer {
+    /** elapsedRealtime at which playback pauses, or 0 when off. */
+    @Volatile
+    var endsAt: Long = 0L
+
+    fun set(minutes: Int) {
+        endsAt = if (minutes <= 0) 0L else SystemClock.elapsedRealtime() + minutes * 60_000L
+    }
+
+    fun remainingMs(): Long = if (endsAt == 0L) 0L else maxOf(0L, endsAt - SystemClock.elapsedRealtime())
+}
+
 /**
  * Owns the ExoPlayer so audio keeps playing with the screen off, with lock-screen and
  * notification controls. The UI talks to it through a MediaController.
@@ -26,11 +40,17 @@ class PlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private val handler = Handler(Looper.getMainLooper())
+    private var ticks = 0
 
-    private val savePositionTask = object : Runnable {
+    private val tick = object : Runnable {
         override fun run() {
-            savePosition()
-            handler.postDelayed(this, 5_000)
+            val player = mediaSession?.player
+            if (player != null && SleepTimer.endsAt != 0L && SleepTimer.remainingMs() == 0L) {
+                SleepTimer.endsAt = 0L
+                player.pause()
+            }
+            if (++ticks % 5 == 0) savePosition()
+            handler.postDelayed(this, 1_000)
         }
     }
 
@@ -50,12 +70,14 @@ class PlaybackService : MediaSessionService() {
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
-                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_SPEECH)
                     .build(),
                 /* handleAudioFocus = */ true,
             )
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
+            .setSeekBackIncrementMs(30_000)
+            .setSeekForwardIncrementMs(30_000)
             .build()
 
         player.addListener(object : Player.Listener {
@@ -87,7 +109,7 @@ class PlaybackService : MediaSessionService() {
             })
             .build()
 
-        handler.postDelayed(savePositionTask, 5_000)
+        handler.postDelayed(tick, 1_000)
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
@@ -100,7 +122,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
-        handler.removeCallbacks(savePositionTask)
+        handler.removeCallbacks(tick)
         savePosition()
         mediaSession?.run {
             player.release()
@@ -110,16 +132,15 @@ class PlaybackService : MediaSessionService() {
         super.onDestroy()
     }
 
-    /** Remembers "torrent → file + position" so an audiobook can be resumed later. */
+    /** Remembers where each book was left, so it can be resumed later. */
     private fun savePosition() {
         val player = mediaSession?.player ?: return
         val item = player.currentMediaItem ?: return
         val (hash, index) = parseMediaId(item.mediaId) ?: return
         val position = player.currentPosition
         if (position <= 0) return
-        val meta = player.mediaMetadata
-        val title = (meta.title ?: item.mediaMetadata.displayTitle)?.toString() ?: ""
-        Prefs.savePosition(this, hash, index, position, title)
+        val duration = player.duration.takeIf { it != C.TIME_UNSET } ?: 0L
+        Prefs.savePosition(this, hash, index, position, duration)
         if (player.isPlaying) Log.i("MagnetStreamer", "playing file=$index position=$position")
     }
 

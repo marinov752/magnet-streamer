@@ -35,7 +35,6 @@ class StreamServer private constructor() : NanoHTTPD("127.0.0.1", 0) {
 
             val size = fs.fileSize(index)
             val mime = Media.mime(fs.fileName(index))
-            TorrentEngine.prepareStream(h, index)
 
             var start = 0L
             var end = size - 1
@@ -66,7 +65,7 @@ class StreamServer private constructor() : NanoHTTPD("127.0.0.1", 0) {
                 NanoHTTPD.newFixedLengthResponse(status, mime, ByteArrayInputStream(ByteArray(0)), 0)
                     .apply { addHeader("Content-Length", length.toString()) }
             } else {
-                NanoHTTPD.newFixedLengthResponse(status, mime, TorrentInputStream(h, ti, index, start, length), length)
+                NanoHTTPD.newFixedLengthResponse(status, mime, TorrentInputStream(hash, h, ti, index, start, length), length)
             }
             response.addHeader("Accept-Ranges", "bytes")
             if (partial) response.addHeader("Content-Range", "bytes $start-$end/$size")
@@ -105,6 +104,7 @@ class StreamServer private constructor() : NanoHTTPD("127.0.0.1", 0) {
  * hash-verified piece buffers, never straight from a possibly half-written file.
  */
 internal class TorrentInputStream(
+    private val hash: String,
     private val handle: TorrentHandle,
     private val ti: TorrentInfo,
     private val fileIndex: Int,
@@ -116,10 +116,13 @@ internal class TorrentInputStream(
     private val fs = ti.files()
     private val pieceLength = ti.pieceLength().toLong()
     private val fileOffset = fs.fileOffset(fileIndex)
-    private val fileSize = fs.fileSize(fileIndex)
-    private val lastPiece = ((fileOffset + fileSize - 1) / pieceLength).toInt()
     private var position = start
     private val endExclusive = start + length
+    // Last piece this reader will ever need (end of the requested range).
+    private val lastPiece = ((fileOffset + maxOf(endExclusive - 1, start)) / pieceLength).toInt()
+    private val windowId = TorrentEngine.newWindowId()
+    private val readAhead = TorrentEngine.readAheadPieces(ti)
+    private var windowStart = -1
 
     private var bufPiece = -1
     private var buf: ByteArray = ByteArray(0)
@@ -141,8 +144,13 @@ internal class TorrentInputStream(
 
         val piece = ((fileOffset + position) / pieceLength).toInt()
         if (piece != bufPiece) {
-            TorrentEngine.prioritizeFrom(handle, piece, lastPiece, pieceLength)
-            val data = TorrentEngine.loadPieceSlice(handle, ti, fileIndex, piece) { closed || cancelled() }
+            if (piece != windowStart) {
+                // Only the pieces just ahead of this reader get downloaded.
+                windowStart = piece
+                val window = piece..minOf(lastPiece, piece + readAhead - 1)
+                TorrentEngine.setWindow(windowId, hash, handle, ti, fileIndex, window)
+            }
+            val data = TorrentEngine.loadPieceSlice(hash, handle, ti, fileIndex, piece) { closed || cancelled() }
                 ?: throw IOException("stream closed")
             buf = data
             bufPiece = piece
@@ -158,6 +166,10 @@ internal class TorrentInputStream(
     }
 
     override fun close() {
+        if (closed) return
         closed = true
+        if (windowStart >= 0) {
+            runCatching { TorrentEngine.setWindow(windowId, hash, handle, ti, fileIndex, null) }
+        }
     }
 }

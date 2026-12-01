@@ -1,90 +1,120 @@
 #!/usr/bin/env bash
-# Runs inside an Android emulator on CI: install the APK, open a magnet, play a file, seek,
-# go to background, and fail on any crash, playback error, or playback that stops advancing.
+# End-to-end test inside an Android emulator, against a local seeder (see seed.py):
+#   library grid → book page (chapters from the M4B) → play → chapter skip → offline download
+#   → background playback → restart with the seeder gone (library + downloaded book work offline).
 set -u
 OUT=smoke
 mkdir -p "$OUT"
 PKG=com.magnetstreamer
 APK=app/build/outputs/apk/release/app-release.apk
-# Sintel (Creative Commons film) — has an HTTP web seed, so it downloads reliably on CI.
-MAGNET='magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=udp%3A%2F%2Fexplodie.org%3A6969&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&ws=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2F'
-TARGET=Sintel.mp4
+MAGNET=$(cat "$1")
+SEEDER_PID=${2:-}
 
 save_logs() { adb logcat -d > "$OUT/logcat.txt"; adb shell dumpsys media_session > "$OUT/media_session.txt"; }
-fail() { echo "SMOKE TEST FAILED: $*"; save_logs; adb exec-out screencap -p > "$OUT/failure.png"; exit 1; }
+shot() { adb exec-out screencap -p > "$OUT/$1.png"; }
+fail() { echo "SMOKE TEST FAILED: $*"; save_logs; shot failure; exit 1; }
 alive() { adb shell pidof $PKG > /dev/null; }
 dump_ui() {
   adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1
   adb shell cat /sdcard/ui.xml | sed 's/<node/\n<node/g'
 }
-# Playback state of *our* media session (other system sessions are ignored).
+# Waits up to $2 seconds for a node whose text or content-desc contains $1; prints the node.
+wait_for() {
+  local node=""
+  for i in $(seq 1 $(( $2 / 2 ))); do
+    node=$(dump_ui | grep -E "(text|content-desc)=\"[^\"]*$1" | head -1)
+    [ -n "$node" ] && { echo "$node"; return 0; }
+    alive || return 1
+    sleep 2
+  done
+  return 1
+}
+tap_node() {
+  local b; b=$(echo "$1" | grep -o 'bounds="\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]"' | head -1 | grep -o '[0-9]*')
+  set -- $b
+  adb shell input tap $(( ($1 + $3) / 2 )) $(( ($2 + $4) / 2 ))
+}
+tap() { local n; n=$(wait_for "$1" "${2:-30}") || fail "'$1' not found"; tap_node "$n"; sleep 1; }
 app_state() {
   adb shell dumpsys media_session | awk -v p="package=$PKG" 'index($0,p){f=1} f && /state=PlaybackState/{print; exit}'
 }
-last_position() {
-  adb logcat -d -s MagnetStreamer:I | grep -o 'position=[0-9]*' | tail -1 | cut -d= -f2
+wait_playing() {
+  for i in $(seq 1 30); do app_state | grep -q PLAYING && return 0; alive || fail "app died"; sleep 2; done
+  fail "not playing: $(app_state)"
 }
+last_position() { adb logcat -d -s MagnetStreamer:I | grep -o 'position=[0-9]*' | tail -1 | cut -d= -f2; }
 check_errors() {
   adb logcat -d > "$OUT/logcat.txt"
   if grep -q "FATAL EXCEPTION" "$OUT/logcat.txt"; then
     grep -A 30 "FATAL EXCEPTION" "$OUT/logcat.txt" | head -60; fail "crash ($1)"
   fi
   if grep -q "ExoPlayerImplInternal: Playback error" "$OUT/logcat.txt"; then
-    grep -A 12 "Playback error" "$OUT/logcat.txt" | head -30; fail "playback error ($1)"
+    grep -A 14 "Playback error" "$OUT/logcat.txt" | head -40; fail "playback error ($1)"
   fi
 }
 
+echo "Magnet: $MAGNET"
 adb install -r -g "$APK" || fail "install"
 adb logcat -c
 adb shell am start -W -a android.intent.action.VIEW -d "'$MAGNET'" $PKG || fail "launch"
 
-echo "Waiting for the file list..."
-found=""
-for i in $(seq 1 60); do
-  sleep 3
-  found=$(dump_ui | grep "$TARGET" | head -1)
-  [ -n "$found" ] && break
-  alive || fail "app died while fetching metadata"
-done
-adb exec-out screencap -p > "$OUT/1-file-list.png"
-[ -n "$found" ] || fail "file list never appeared"
-echo "File list OK"
+echo "1. Library grid"
+wait_for "Alpha Book" 120 > /dev/null || fail "library never showed its books"
+wait_for "Gamma Book" 10 > /dev/null || fail "folder book (Gamma) missing"
+sleep 8 # let covers load
+shot 1-library
+check_errors "library"
 
-b=$(echo "$found" | grep -o 'bounds="\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]"' | head -1 | grep -o '[0-9]*')
-set -- $b
-adb shell input tap $(( ($1 + $3) / 2 )) $(( ($2 + $4) / 2 ))
+echo "2. Book page with chapters read from the M4B"
+tap "Alpha Book"
+wait_for "Chapter One" 60 > /dev/null || fail "chapters never appeared"
+shot 2-book
 
-echo "Waiting for playback to start..."
-for i in $(seq 1 40); do
-  sleep 3
-  app_state | grep -q "PLAYING" && break
-  alive || fail "app died after tapping play"
-done
-app_state | grep -q "PLAYING" || fail "never started playing: $(app_state)"
-echo "Playback started"
-
-echo "Playing for 60 s..."
-sleep 60
-adb exec-out screencap -p > "$OUT/2-playing.png"
-check_errors "first minute"
-pos=$(last_position); echo "position after 1 min: ${pos:-none} ms"
-[ "${pos:-0}" -gt 40000 ] || fail "playback did not advance (position=${pos:-none})"
-
-echo "Seeking forward ~2.5 min (fresh range requests + piece deadlines)..."
-for i in $(seq 1 10); do adb shell input keyevent KEYCODE_MEDIA_FAST_FORWARD; sleep 0.3; done
-sleep 30
-adb exec-out screencap -p > "$OUT/3-after-seek.png"
-check_errors "after seek"
-pos2=$(last_position); echo "position after seek: ${pos2:-none} ms"
-[ "${pos2:-0}" -gt $(( ${pos:-0} + 100000 )) ] || fail "seek did not move forward / stalled (position=${pos2:-none})"
-
-echo "Background playback..."
-adb shell input keyevent KEYCODE_HOME
+echo "3. Play"
+tap "Play"
+wait_playing
 sleep 20
+shot 3-player
+check_errors "playing"
+pos=$(last_position); echo "position: ${pos:-none}"
+[ "${pos:-0}" -gt 10000 ] || fail "playback not advancing (${pos:-none})"
+
+echo "4. Next chapter"
+tap "Next" 10
+sleep 8
+pos2=$(last_position); echo "after next chapter: ${pos2:-none}"
+[ "${pos2:-0}" -ge 60000 ] || fail "chapter skip did not jump to chapter 2 (${pos2:-none})"
+check_errors "chapter skip"
+
+echo "5. Download for offline"
+adb shell input keyevent KEYCODE_BACK; sleep 2      # player -> book page
+tap "Download"
+wait_for "Downloaded" 90 > /dev/null || fail "download never completed"
+shot 4-downloaded
+
+echo "6. Background playback"
+adb shell input keyevent KEYCODE_HOME
+sleep 15
 check_errors "background"
-app_state | grep -q "PLAYING" || fail "stopped playing in background: $(app_state)"
-pos3=$(last_position); echo "position in background: ${pos3:-none} ms"
-[ "${pos3:-0}" -gt "${pos2:-0}" ] || fail "playback did not advance in background"
+app_state | grep -q PLAYING || fail "stopped in background: $(app_state)"
+
+echo "7. Restart with the seeder gone: library + downloaded book must work offline"
+[ -n "$SEEDER_PID" ] && kill "$SEEDER_PID" 2>/dev/null
+adb shell am force-stop $PKG
+sleep 2
+adb logcat -c
+adb shell am start -W -n $PKG/.MainActivity || fail "relaunch"
+wait_for "Alpha Book" 20 > /dev/null || fail "library did not reopen from saved state"
+shot 5-reopened-offline
+tap "Alpha Book" # the "Continue listening" card plays directly; a grid tile opens the book page
+sleep 3
+if node=$(wait_for "Resume" 4); then tap_node "$node"; fi
+wait_playing
+sleep 10
+check_errors "offline playback"
+pos3=$(last_position); echo "offline position: ${pos3:-none}"
+[ "${pos3:-0}" -gt 60000 ] || fail "offline resume did not continue where it stopped (${pos3:-none})"
+shot 6-offline-playing
 
 save_logs
 echo "SMOKE TEST PASSED"

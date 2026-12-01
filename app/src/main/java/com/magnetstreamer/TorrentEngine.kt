@@ -1,8 +1,10 @@
 package com.magnetstreamer
 
 import android.content.Context
+import android.system.Os
 import org.libtorrent4j.AddTorrentParams
 import org.libtorrent4j.AlertListener
+import org.libtorrent4j.FileStorage
 import org.libtorrent4j.Priority
 import org.libtorrent4j.SessionHandle
 import org.libtorrent4j.SessionManager
@@ -12,14 +14,26 @@ import org.libtorrent4j.Sha1Hash
 import org.libtorrent4j.TorrentFlags
 import org.libtorrent4j.TorrentHandle
 import org.libtorrent4j.TorrentInfo
+import org.libtorrent4j.Vectors
+import org.libtorrent4j.alerts.AddTorrentAlert
 import org.libtorrent4j.alerts.Alert
 import org.libtorrent4j.alerts.AlertType
+import org.libtorrent4j.alerts.MetadataReceivedAlert
+import org.libtorrent4j.alerts.SaveResumeDataAlert
+import org.libtorrent4j.swig.byte_vector
+import org.libtorrent4j.swig.error_code
+import org.libtorrent4j.swig.int_bitfield_map
+import org.libtorrent4j.swig.libtorrent
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.thread
 
 data class TorrentFile(
     val index: Int,
@@ -36,19 +50,21 @@ data class Snapshot(
     val downloadRate: Int,
     val uploadRate: Int,
     val dhtNodes: Long,
-    val files: List<TorrentFile>?,
-    val fileProgress: LongArray,
-    val error: String?,
 )
 
 /**
- * Wraps a single libtorrent session. Torrents are added with every file set to "don't download";
- * a file only starts downloading when it is streamed, and then in sequential order with
- * deadlines on the pieces right ahead of the playback position.
+ * One libtorrent session for all libraries.
+ *
+ * Streaming model: every file starts as "don't download". Reads (the player, cover and tag
+ * lookups) open a *window* of pieces just ahead of the read position; only those pieces are
+ * fetched. Files marked offline are downloaded completely. Everything else that was fetched
+ * is cache, cleaned up on start when it grows too large.
+ *
+ * State (which pieces we have, the file list) is saved as resume data, so a library opens
+ * instantly on the next start, even offline, without re-checking the files.
  */
 object TorrentEngine {
 
-    /** Extra public trackers appended to every magnet so hash-only links find peers faster. */
     private val publicTrackers = listOf(
         "udp://tracker.opentrackr.org:1337/announce",
         "udp://open.demonii.com:1337/announce",
@@ -59,33 +75,71 @@ object TorrentEngine {
         "udp://tracker.dler.org:6969/announce",
         "udp://tracker.openbittorrent.com:6969/announce",
         "udp://opentracker.io:6969/announce",
-        "udp://tracker.tiny-vps.com:6969/announce",
         "https://tracker.tamersunion.org:443/announce",
     )
+
+    private const val READ_AHEAD_BYTES = 24L * 1024 * 1024
+    private const val CACHE_LIMIT_BYTES = 1024L * 1024 * 1024
 
     private val session = SessionManager(false)
     private val pieceSignal = Object()
     private val ready = CountDownLatch(1)
+    private val lock = Any()
+    private val windowIds = AtomicLong()
 
+    private lateinit var app: Context
     lateinit var downloadDir: File
         private set
+    private lateinit var resumeDir: File
+
+    private class Window(val fileIndex: Int, val pieces: IntRange)
+
+    private class TState(val hash: String) {
+        var magnet: String? = null
+        val offline = HashSet<Int>()
+        val wantedFiles = HashSet<Int>() // file priority > 0 in the current session
+        val windows = HashMap<Long, Window>()
+        var forceClean = false
+    }
+
+    private val states = ConcurrentHashMap<String, TState>()
+    private val resumeLatches = ConcurrentHashMap<String, CountDownLatch>()
+
+    // ------------------------------------------------------------------ lifecycle
 
     fun start(context: Context) {
         synchronized(this) {
             if (ready.count == 0L) return
-            // Internal app storage (ext4/f2fs): avoids the FUSE layer on Android/data, which is
-            // slow and unreliable for libtorrent's memory-mapped writes.
-            downloadDir = File(context.filesDir, "torrents")
-            downloadDir.mkdirs()
+            app = context.applicationContext
+            downloadDir = File(app.filesDir, "torrents").apply { mkdirs() }
+            resumeDir = File(app.filesDir, "resume").apply { mkdirs() }
 
             session.addListener(object : AlertListener {
                 override fun types(): IntArray = intArrayOf(
                     AlertType.PIECE_FINISHED.swig(),
                     AlertType.METADATA_RECEIVED.swig(),
+                    AlertType.ADD_TORRENT.swig(),
                     AlertType.TORRENT_ERROR.swig(),
+                    AlertType.SAVE_RESUME_DATA.swig(),
+                    AlertType.SAVE_RESUME_DATA_FAILED.swig(),
                 )
 
                 override fun alert(alert: Alert<*>) {
+                    try {
+                        when (alert) {
+                            is MetadataReceivedAlert -> {
+                                onTorrentReady(alert.handle())
+                                alert.handle().saveResumeData(TorrentHandle.SAVE_INFO_DICT)
+                            }
+                            is AddTorrentAlert -> {
+                                val h = alert.handle()
+                                if (h.isValid && h.torrentFile() != null) onTorrentReady(h)
+                            }
+                            is SaveResumeDataAlert -> writeResume(alert)
+                            else -> {}
+                        }
+                    } catch (_: Throwable) {
+                    }
                     synchronized(pieceSignal) { pieceSignal.notifyAll() }
                 }
             })
@@ -94,16 +148,31 @@ object TorrentEngine {
                 .connectionsLimit(200)
                 .activeDownloads(8)
                 .activeLimit(16)
+            // Big libraries have big metadata (thousands of files); libtorrent4j's default is 2 MB.
+            settings.setMaxMetadataSize(64 * 1024 * 1024)
             val params = SessionParams(settings)
             // The default (mmap) backend can report a piece as "have" while its blocks are still
             // being written. The posix backend writes synchronously, so a verified piece is on disk.
             params.setPosixDiskIO()
             session.start(params)
             ready.countDown()
+
+            thread(isDaemon = true, name = "resume-saver") {
+                while (true) {
+                    Thread.sleep(120_000)
+                    runCatching { saveAll(onlyIfNeeded = true) }
+                }
+            }
         }
     }
 
     private fun awaitReady() = ready.await()
+
+    private fun state(hash: String): TState = states.getOrPut(hash) {
+        TState(hash).also { it.offline.addAll(Prefs.offlineFiles(app, hash)) }
+    }
+
+    // ------------------------------------------------------------------ adding torrents
 
     fun infoHash(magnet: String): String =
         AddTorrentParams.parseMagnetUri(magnet).infoHashes.best.toHex()
@@ -114,15 +183,23 @@ object TorrentEngine {
         val withTrackers = magnet + publicTrackers.joinToString("") {
             "&tr=" + URLEncoder.encode(it, "UTF-8")
         }
-        val params = AddTorrentParams.parseMagnetUri(withTrackers)
-        val hash = params.infoHashes.best.toHex()
+        val parsed = AddTorrentParams.parseMagnetUri(withTrackers)
+        val hash = parsed.infoHashes.best.toHex()
+        val st = state(hash)
+        st.magnet = magnet
         if (find(hash) != null) return hash
 
+        val params = loadResume(hash)?.also { prepareResume(it, st) } ?: parsed
         params.savePath = downloadDir.absolutePath
         params.flags = params.flags
             .or_(TorrentFlags.DEFAULT_DONT_DOWNLOAD)
             .and_(TorrentFlags.AUTO_MANAGED.inv())
             .and_(TorrentFlags.PAUSED.inv())
+            .and_(TorrentFlags.SEQUENTIAL_DOWNLOAD.inv())
+        synchronized(lock) {
+            st.wantedFiles.clear()
+            st.windows.clear()
+        }
         session.swig().async_add_torrent(params.swig())
         return hash
     }
@@ -132,6 +209,16 @@ object TorrentEngine {
         return session.find(Sha1Hash.parseHex(hash))?.takeIf { it.isValid }
     }
 
+    /** Files become wanted per session; offline files are re-applied whenever a torrent loads. */
+    private fun onTorrentReady(h: TorrentHandle) {
+        val ti = h.torrentFile() ?: return
+        val st = state(h.infoHash().toHex())
+        synchronized(lock) {
+            val fs = ti.files()
+            for (f in st.offline) ensureWanted(h, st, fs, f)
+        }
+    }
+
     fun files(ti: TorrentInfo): List<TorrentFile> {
         val fs = ti.files()
         return (0 until fs.numFiles())
@@ -139,7 +226,7 @@ object TorrentEngine {
             .map { i -> TorrentFile(i, fs.filePath(i), fs.fileName(i), fs.fileSize(i)) }
     }
 
-    fun snapshot(hash: String, includeFiles: Boolean): Snapshot? {
+    fun snapshot(hash: String): Snapshot? {
         val h = find(hash) ?: return null
         val st = h.status()
         val ti = if (st.hasMetadata()) h.torrentFile() else null
@@ -151,27 +238,90 @@ object TorrentEngine {
             downloadRate = st.downloadPayloadRate(),
             uploadRate = st.uploadPayloadRate(),
             dhtNodes = session.dhtNodes(),
-            files = if (includeFiles && ti != null) files(ti) else null,
-            fileProgress = if (ti != null) h.fileProgress() else LongArray(0),
-            error = null,
         )
     }
 
-    /** Called when a file is about to be streamed: make sure it downloads, in order. */
-    fun prepareStream(h: TorrentHandle, fileIndex: Int) {
-        if (h.filePriority(fileIndex) == Priority.IGNORE) {
-            h.filePriority(fileIndex, Priority.DEFAULT)
-        }
-        h.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
+    /** Bytes downloaded per file (piece granularity: cheap even for thousands of files). */
+    fun fileProgress(hash: String): LongArray {
+        val h = find(hash) ?: return LongArray(0)
+        return h.fileProgress(TorrentHandle.PIECE_GRANULARITY)
     }
 
-    /** Puts deadlines on the pieces just ahead of the read position so they arrive first. */
-    fun prioritizeFrom(h: TorrentHandle, piece: Int, lastPiece: Int, pieceLength: Long) {
-        val window = (READ_AHEAD_BYTES / pieceLength).toInt().coerceIn(3, 40)
-        val end = minOf(lastPiece, piece + window - 1)
-        for ((k, p) in (piece..end).withIndex()) {
-            if (!h.havePiece(p)) h.setPieceDeadline(p, k * 400)
+    // ------------------------------------------------------------------ priorities
+
+    fun newWindowId(): Long = windowIds.incrementAndGet()
+
+    /**
+     * Declares which pieces a reader needs right now ([pieces] = null when it is done).
+     * Only window pieces and offline files are downloaded.
+     */
+    fun setWindow(id: Long, hash: String, h: TorrentHandle, ti: TorrentInfo, fileIndex: Int, pieces: IntRange?) {
+        synchronized(lock) {
+            val st = state(hash)
+            val fs = ti.files()
+            val old = st.windows[id]
+            if (pieces == null) st.windows.remove(id) else st.windows[id] = Window(fileIndex, pieces)
+            ensureWanted(h, st, fs, fileIndex)
+            old?.pieces?.forEach { p ->
+                if (pieces == null || p !in pieces) {
+                    h.resetPieceDeadline(p)
+                    h.piecePriority(p, priorityFor(st, fs, p))
+                }
+            }
+            pieces?.forEachIndexed { k, p ->
+                h.piecePriority(p, priorityFor(st, fs, p))
+                if (k < 4 && !h.havePiece(p)) h.setPieceDeadline(p, k * 300)
+            }
         }
+    }
+
+    /** Gives [fileIndex] a non-zero file priority so its data is written to the real file. */
+    private fun ensureWanted(h: TorrentHandle, st: TState, fs: FileStorage, fileIndex: Int) {
+        if (!st.wantedFiles.add(fileIndex)) return
+        h.filePriority(fileIndex, Priority.DEFAULT)
+        if (fs.fileSize(fileIndex) == 0L) return
+        // A file priority sets all its pieces; keep only what is actually needed.
+        for (p in fs.pieceIndexAtFile(fileIndex)..fs.lastPieceIndexAtFile(fileIndex)) {
+            h.piecePriority(p, priorityFor(st, fs, p))
+        }
+    }
+
+    private fun priorityFor(st: TState, fs: FileStorage, piece: Int): Priority {
+        if (st.windows.values.any { piece in it.pieces }) return Priority.TOP_PRIORITY
+        for (f in fs.fileIndexAtPiece(piece)..fs.lastFileIndexAtPiece(piece)) {
+            if (f in st.offline) return Priority.DEFAULT
+        }
+        return Priority.IGNORE
+    }
+
+    fun isOffline(hash: String, fileIndex: Int) = state(hash).offline.contains(fileIndex)
+
+    /** Marks files for offline listening (download completely) or back to stream-only. */
+    fun setOffline(hash: String, files: List<Int>, on: Boolean) {
+        val st = state(hash)
+        synchronized(lock) {
+            if (on) st.offline.addAll(files) else st.offline.removeAll(files.toSet())
+            Prefs.saveOfflineFiles(app, hash, st.offline)
+        }
+        val h = find(hash) ?: return
+        val ti = h.torrentFile() ?: return
+        synchronized(lock) {
+            val fs = ti.files()
+            for (f in files) {
+                ensureWanted(h, st, fs, f)
+                if (fs.fileSize(f) == 0L) continue
+                for (p in fs.pieceIndexAtFile(f)..fs.lastPieceIndexAtFile(f)) {
+                    h.piecePriority(p, priorityFor(st, fs, p))
+                }
+            }
+        }
+        h.saveResumeData(TorrentHandle.SAVE_INFO_DICT)
+    }
+
+    // ------------------------------------------------------------------ reading
+
+    private val sliceCache = object : LinkedHashMap<String, ByteArray>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?) = size > 3
     }
 
     /** Blocks until [piece] is downloaded and verified. Returns false if cancelled. */
@@ -189,12 +339,15 @@ object TorrentEngine {
      * so the player never gets half-written data. Returns null if cancelled.
      */
     fun loadPieceSlice(
+        hash: String,
         h: TorrentHandle,
         ti: TorrentInfo,
         fileIndex: Int,
         piece: Int,
         cancelled: () -> Boolean,
     ): ByteArray? {
+        val key = "$hash:$fileIndex:$piece"
+        synchronized(sliceCache) { sliceCache[key] }?.let { return it }
         if (!waitForPiece(h, piece, cancelled)) return null
         val fs = ti.files()
         val pieceStart = piece.toLong() * ti.pieceLength()
@@ -219,7 +372,10 @@ object TorrentEngine {
             } catch (_: IOException) {
                 false
             }
-            if (ok) return data
+            if (ok) {
+                synchronized(sliceCache) { sliceCache[key] = data }
+                return data
+            }
             if (cancelled() || !h.isValid) return null
             attempts++
             if (attempts == 10) h.flushCache()
@@ -231,12 +387,14 @@ object TorrentEngine {
     private fun sha1Hex(data: ByteArray): String =
         MessageDigest.getInstance("SHA-1").digest(data).joinToString("") { "%02x".format(it) }
 
-    /** Reads [length] bytes of a file at [position], waiting for pieces as needed. */
+    /** Window size in pieces for streaming reads. */
+    fun readAheadPieces(ti: TorrentInfo): Int = (READ_AHEAD_BYTES / ti.pieceLength()).toInt().coerceIn(2, 40)
+
+    /** Reads [length] bytes of a file at [position], downloading just the pieces needed. */
     fun readBytes(hash: String, fileIndex: Int, position: Long, length: Int, cancelled: () -> Boolean): ByteArray {
         val h = find(hash) ?: throw IOException("torrent not loaded")
         val ti = h.torrentFile() ?: throw IOException("metadata not ready")
-        prepareStream(h, fileIndex)
-        TorrentInputStream(h, ti, fileIndex, position, length.toLong(), cancelled).use { input ->
+        TorrentInputStream(hash, h, ti, fileIndex, position, length.toLong(), cancelled).use { input ->
             val out = ByteArray(length)
             var off = 0
             while (off < length) {
@@ -244,40 +402,133 @@ object TorrentEngine {
                 if (n <= 0) break
                 off += n
             }
+            if (off < length && cancelled()) throw IOException("cancelled")
             return if (off == length) out else out.copyOf(off)
         }
     }
 
-    /** Removes a torrent from the session and deletes its downloaded data. */
-    fun remove(hash: String, name: String) {
-        val h = find(hash)
-        if (h != null) {
-            session.remove(h, SessionHandle.DELETE_FILES)
-            Thread.sleep(300)
+    // ------------------------------------------------------------------ resume data + cache
+
+    private fun resumeFile(hash: String) = File(resumeDir, "$hash.resume")
+
+    private fun writeResume(alert: SaveResumeDataAlert) {
+        val params = alert.params()
+        if (params.torrentInfo == null) return
+        val hash = params.infoHashes.best.toHex()
+        val bytes = AddTorrentParams.writeResumeDataBuf(params)
+        val tmp = File(resumeDir, "$hash.tmp")
+        tmp.writeBytes(bytes)
+        tmp.renameTo(resumeFile(hash))
+        resumeLatches.remove(hash)?.countDown()
+    }
+
+    private fun loadResume(hash: String): AddTorrentParams? {
+        val f = resumeFile(hash)
+        if (!f.exists()) return null
+        return try {
+            val ec = error_code()
+            val p = libtorrent.read_resume_data_ex(Vectors.bytes2byte_vector(f.readBytes()), ec)
+            if (ec.value() != 0) null else AddTorrentParams(p)
+        } catch (_: Throwable) {
+            null
         }
-        // Also clean up data left over from an earlier app session (torrent not loaded now).
+    }
+
+    /** Saves resume data for every torrent (called periodically and when the app goes to background). */
+    fun saveAll(onlyIfNeeded: Boolean = false) {
+        if (ready.count != 0L) return
+        for (th in session.swig().get_torrents()) {
+            if (!th.is_valid()) continue
+            val h = TorrentHandle(th)
+            if (h.torrentFile() == null) continue
+            if (onlyIfNeeded && !h.needSaveResumeData()) continue
+            h.saveResumeData(TorrentHandle.SAVE_INFO_DICT)
+        }
+    }
+
+    /** Resets saved priorities and, if the cache is too big (or forced), deletes streamed data. */
+    private fun prepareResume(params: AddTorrentParams, st: TState) {
+        val p = params.swig()
+        p.set_file_priorities(byte_vector())
+        p.set_piece_priorities(byte_vector())
+        val ti = params.torrentInfo ?: return
+        val keep = st.offline + Prefs.recentFiles(app, st.hash, 1)
+        if (!st.forceClean && cacheBytes(st.hash, ti, keep) < CACHE_LIMIT_BYTES) return
+        st.forceClean = false
+
+        val fs = ti.files()
+        val have = p.get_have_pieces()
+        val bits = have.size()
+        for (f in 0 until fs.numFiles()) {
+            if (f in keep || fs.fileSize(f) == 0L || fs.padFileAt(f)) continue
+            for (piece in fs.pieceIndexAtFile(f)..fs.lastPieceIndexAtFile(f)) {
+                if (piece < bits) have.clear_bit(piece)
+            }
+            File(fs.filePath(f, downloadDir.absolutePath)).delete()
+        }
+        p.set_have_pieces(have)
+        p.set_unfinished_pieces(int_bitfield_map())
+        File(downloadDir, ".${st.hash}.parts").delete()
+    }
+
+    private fun allocated(f: File): Long =
+        try { Os.stat(f.absolutePath).st_blocks * 512 } catch (_: Exception) { 0L }
+
+    private fun cacheBytes(hash: String, ti: TorrentInfo, keep: Set<Int>): Long {
+        val fs = ti.files()
+        var total = allocated(File(downloadDir, ".$hash.parts"))
+        for (f in 0 until fs.numFiles()) {
+            if (f in keep) continue
+            val file = File(fs.filePath(f, downloadDir.absolutePath))
+            if (file.exists()) total += allocated(file)
+        }
+        return total
+    }
+
+    /** Storage used by a library: (offline bytes, cache bytes). */
+    fun storage(hash: String): Pair<Long, Long> {
+        val h = find(hash) ?: return 0L to 0L
+        val ti = h.torrentFile() ?: return 0L to 0L
+        val st = state(hash)
+        val fs = ti.files()
+        var offline = 0L
+        for (f in st.offline) {
+            val file = File(fs.filePath(f, downloadDir.absolutePath))
+            if (file.exists()) offline += allocated(file)
+        }
+        return offline to cacheBytes(hash, ti, st.offline)
+    }
+
+    /** Deletes streamed (non-offline) data now: save state, unload, clean, reload. */
+    fun clearCache(hash: String) {
+        val h = find(hash) ?: return
+        val st = state(hash)
+        val magnet = st.magnet ?: return
+        val latch = CountDownLatch(1)
+        resumeLatches[hash] = latch
+        h.saveResumeData(TorrentHandle.SAVE_INFO_DICT)
+        latch.await(10, TimeUnit.SECONDS)
+        session.remove(h)
+        for (i in 0 until 50) {
+            if (find(hash) == null) break
+            Thread.sleep(100)
+        }
+        Thread.sleep(300)
+        st.forceClean = true
+        add(magnet)
+    }
+
+    /** Removes a library: unloads it and deletes all its data. */
+    fun removeLibrary(hash: String, name: String) {
+        find(hash)?.let { session.remove(it, SessionHandle.DELETE_FILES) }
+        Thread.sleep(500)
+        resumeFile(hash).delete()
+        File(downloadDir, ".$hash.parts").delete()
         if (name.isNotBlank()) {
             val target = File(downloadDir, name)
-            val root = downloadDir.canonicalPath + File.separator
-            if (target.canonicalPath.startsWith(root) && target.exists()) target.deleteRecursively()
+            if (target.canonicalPath.startsWith(downloadDir.canonicalPath + File.separator)) target.deleteRecursively()
         }
-        File(downloadDir, ".$hash.parts").delete()
+        Prefs.saveOfflineFiles(app, hash, emptySet())
+        states.remove(hash)
     }
-
-    /** Removes every torrent and wipes the download folder. */
-    fun clearAll() {
-        awaitReady()
-        for (th in session.swig().get_torrents()) {
-            if (th.is_valid()) session.swig().remove_torrent(th, SessionHandle.DELETE_FILES)
-        }
-        Thread.sleep(500)
-        downloadDir.listFiles()?.forEach { it.deleteRecursively() }
-    }
-
-    fun downloadedBytes(): Long {
-        if (!this::downloadDir.isInitialized) return 0
-        return downloadDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
-    }
-
-    private const val READ_AHEAD_BYTES = 12L * 1024 * 1024
 }
