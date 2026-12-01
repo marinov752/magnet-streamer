@@ -177,6 +177,7 @@ object TorrentEngine {
                 while (true) {
                     Thread.sleep(20_000)
                     runCatching { rememberConnectedPeers() }
+                    runCatching { kickStalledDownloads() }
                     if (++n % 6 == 0) runCatching { saveAll(onlyIfNeeded = true) }
                 }
             }
@@ -355,16 +356,41 @@ object TorrentEngine {
         lastPeerKick[hash] = now
         thread(isDaemon = true, name = "peer-kick") {
             runCatching {
-                if (!h.isValid || h.status().numPeers() >= 3) return@runCatching
+                if (!h.isValid) return@runCatching
+                val st = h.status()
+                // Several peers and data flowing: fine. The peer count alone isn't enough, since
+                // half-open connections and peers without the wanted pieces count too.
+                if (st.numPeers() >= 3 && st.downloadPayloadRate() > 0) return@runCatching
+                val connected = h.peerInfo().mapNotNull { parseEndpoint(it.ip()) }
+                    .map { "${it.first}|${it.second}" }.toSet()
                 val peers = knownPeers[hash]?.let { synchronized(it) { it.toList() } }.orEmpty()
+                    .filter { it !in connected }
                 for (key in peers.takeLast(50)) {
                     val host = key.substringBefore('|')
                     val port = key.substringAfter('|').toIntOrNull() ?: continue
                     runCatching { h.swig().connect_peer(TcpEndpoint(host, port).swig()) }
                 }
-                h.forceReannounce()
-                h.forceDHTAnnounce()
+                Log.i(TAG, "stalled with ${st.numPeers()} peers ${connected.take(5)}: redialing ${minOf(peers.size, 50)} known peers")
+                // Trackers dislike frequent announces; once a minute is plenty.
+                if (now - (lastReannounce[hash] ?: 0L) >= 60_000) {
+                    lastReannounce[hash] = now
+                    h.forceReannounce()
+                    h.forceDHTAnnounce()
+                }
             }
+        }
+    }
+
+    private val lastReannounce = ConcurrentHashMap<String, Long>()
+
+    /** Offline downloads that are queued but not finished also need peers back after a drop. */
+    private fun kickStalledDownloads() {
+        if (!downloadsAllowed) return
+        for ((hash, st) in states) {
+            val queued = synchronized(st) { st.offline.any { it !in st.paused } }
+            if (!queued) continue
+            val h = find(hash) ?: continue
+            if (!h.status().isFinished) findPeersIfNone(hash, h)
         }
     }
 
@@ -506,10 +532,13 @@ object TorrentEngine {
     }
 
     /** Blocks until [piece] is downloaded and verified. Returns false if cancelled. */
-    fun waitForPiece(h: TorrentHandle, piece: Int, cancelled: () -> Boolean): Boolean {
+    private fun waitForPiece(hash: String, h: TorrentHandle, piece: Int, cancelled: () -> Boolean): Boolean {
+        var waits = 0
         while (!h.havePiece(piece)) {
             if (cancelled() || !h.isValid) return false
             synchronized(pieceSignal) { pieceSignal.wait(500) }
+            // Still waiting after a while: peers may have dropped us, so look for them again.
+            if (++waits % 20 == 0) findPeersIfNone(hash, h)
         }
         return true
     }
@@ -529,7 +558,7 @@ object TorrentEngine {
     ): ByteArray? {
         val key = "$hash:$fileIndex:$piece"
         synchronized(sliceCache) { sliceCache[key] }?.let { return it }
-        if (!waitForPiece(h, piece, cancelled)) return null
+        if (!waitForPiece(hash, h, piece, cancelled)) return null
         val fs = ti.files()
         val pieceStart = piece.toLong() * ti.pieceLength()
         val pieceEnd = pieceStart + ti.pieceSize(piece)
