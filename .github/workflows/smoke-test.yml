@@ -22,7 +22,7 @@ jobs:
           gradle-version: "8.10.2"
 
       - name: Build APK
-        run: gradle assembleRelease
+        run: gradle assembleRelease -PwithX86
 
       - name: Enable KVM
         run: |

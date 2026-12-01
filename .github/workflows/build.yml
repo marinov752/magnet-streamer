@@ -3,10 +3,19 @@ name: Build APK
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - ".github/smoke-test.sh"
+      - ".github/workflows/smoke-test.yml"
   workflow_dispatch:
 
 permissions:
   contents: write
+
+# A newer push replaces a build that is still running.
+concurrency:
+  group: build-apk
+  cancel-in-progress: true
 
 jobs:
   build:

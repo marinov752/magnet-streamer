@@ -21,7 +21,9 @@ android {
         versionCode = ciVersionCode
         versionName = "1.0.$ciVersionCode"
         ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+            // Phones only. Pass -PwithX86 to also include x86_64 (emulator smoke test).
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            if (project.hasProperty("withX86")) abiFilters += "x86_64"
         }
     }
 
