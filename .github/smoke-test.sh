@@ -57,6 +57,17 @@ tap_menu() {
   adb shell input tap $(( ($1 + $3) / 2 )) $(( $4 + (32 + 48 * item) * density / 160 ))
   sleep 1
 }
+# Waits up to $2 seconds for $1, scrolling down a bit each time: lists only lay out what is
+# on screen, and the small emulator screen cuts book pages off.
+find_scrolling() {
+  local end=$(( SECONDS + $2 ))
+  while [ $SECONDS -lt $end ]; do
+    wait_for "$1" 2 > /dev/null && return 0
+    adb shell input swipe 160 480 160 330 300; sleep 1
+  done
+  return 1
+}
+scroll_top() { for i in 1 2 3 4 5; do adb shell input swipe 160 200 160 560 150; done; sleep 1; }
 app_state() {
   adb shell dumpsys media_session | awk -v p="package=$PKG" 'index($0,p){f=1} f && /state=PlaybackState/{print; exit}'
 }
@@ -67,8 +78,9 @@ wait_playing() {
 last_position() { adb logcat -d -s MagnetStreamer:I | grep -o 'position=[0-9]*' | tail -1 | cut -d= -f2; }
 check_errors() {
   adb logcat -d > "$OUT/logcat.txt"
-  if grep -q "FATAL EXCEPTION" "$OUT/logcat.txt"; then
-    grep -A 30 "FATAL EXCEPTION" "$OUT/logcat.txt" | head -60; fail "crash ($1)"
+  # Only our own crashes count (other apps on the emulator image crash now and then).
+  if grep -A 1 "FATAL EXCEPTION" "$OUT/logcat.txt" | grep -q "Process: $PKG,"; then
+    grep -A 30 "FATAL EXCEPTION" "$OUT/logcat.txt" | grep -A 29 "Process: $PKG," | head -60; fail "crash ($1)"
   fi
   if grep -q "ExoPlayerImplInternal: Playback error" "$OUT/logcat.txt"; then
     grep -A 14 "Playback error" "$OUT/logcat.txt" | head -40; fail "playback error ($1)"
@@ -107,10 +119,12 @@ sleep 1
 
 echo "2. Book page with chapters read from the M4B"
 tap "Alpha Book"
-wait_for "Chapter One" 60 > /dev/null || fail "chapters never appeared"
+wait_for "3 chapters" 60 > /dev/null || fail "chapters never read"
+find_scrolling "Chapter One" 20 || fail "chapter list not shown"
 shot 2-book
 
 echo "2b. Status + a custom list"
+scroll_top
 tap "Want to read"
 tap "+ Add to list"
 field=$(dump_ui | grep 'class="android.widget.EditText"' | head -1)
@@ -142,7 +156,8 @@ tap "Save" 10
 
 echo "5. Download for offline"
 adb shell input keyevent KEYCODE_BACK; sleep 2      # player -> book page
-wait_for "Bookmarks" 10 > /dev/null || fail "bookmark not shown on the book page"
+find_scrolling "Bookmarks" 20 || fail "bookmark not shown on the book page"
+scroll_top
 tap "Download"
 wait_for "Downloaded" 90 > /dev/null || fail "download never completed"
 shot 4-downloaded

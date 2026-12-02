@@ -38,6 +38,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -925,13 +926,13 @@ private fun BookStatusAndLists(vm: MainViewModel, book: Book) {
     var addToList by remember { mutableStateOf(false) }
     val status = vm.statusOf(book)
     Column(Modifier.padding(horizontal = 24.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Sized to their labels (equal widths cut them off on narrow phones); scrolls if needed.
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
             BookStatus.entries.forEach { s ->
                 FilterChip(
                     selected = status == s,
                     onClick = { vm.setStatus(book, if (status == s) null else s) },
                     label = { Text(s.label, maxLines = 1) },
-                    modifier = Modifier.weight(1f),
                 )
             }
         }
