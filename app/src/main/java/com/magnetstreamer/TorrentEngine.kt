@@ -130,6 +130,8 @@ object TorrentEngine {
                     AlertType.TORRENT_ERROR.swig(),
                     AlertType.SAVE_RESUME_DATA.swig(),
                     AlertType.SAVE_RESUME_DATA_FAILED.swig(),
+                    AlertType.PEER_CONNECT.swig(),
+                    AlertType.PEER_DISCONNECTED.swig(),
                 )
 
                 override fun alert(alert: Alert<*>) {
@@ -144,7 +146,8 @@ object TorrentEngine {
                                 if (h.isValid && h.torrentFile() != null) onTorrentReady(h)
                             }
                             is SaveResumeDataAlert -> writeResume(alert)
-                            else -> {}
+                            // A few peer events help diagnose stalls; capped so big swarms don't flood the log.
+                            else -> if (peerEvents++ < 300) Log.i(TAG, "peer ${alert.type()}: ${alert.message()}")
                         }
                     } catch (t: Throwable) {
                         Log.w(TAG, "alert handling failed: ${alert.type()}", t)
@@ -382,6 +385,7 @@ object TorrentEngine {
     }
 
     private val lastReannounce = ConcurrentHashMap<String, Long>()
+    private var peerEvents = 0
 
     /** Offline downloads that are queued but not finished also need peers back after a drop. */
     private fun kickStalledDownloads() {

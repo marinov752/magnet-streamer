@@ -38,7 +38,18 @@ with open(magnet_out, "w") as f:
     f.write(magnet)
 print("seeding", info.num_files(), "files,", info.num_pieces(), "pieces:", magnet, flush=True)
 
+ses.apply_settings({"alert_mask": lt.alert.category_t.peer_notification
+                    | lt.alert.category_t.connect_notification
+                    | lt.alert.category_t.error_notification})
+start = time.time()
+n = 0
 while True:
-    time.sleep(10)
-    s = h.status()
-    print(f"seeder: peers={s.num_peers} up={s.total_upload} state={s.state}", flush=True)
+    time.sleep(1)
+    for a in ses.pop_alerts():
+        name = type(a).__name__
+        if "peer" in name or "error" in name:
+            print(f"[{time.time() - start:6.1f}s] {name}: {a.message()}", flush=True)
+    n += 1
+    if n % 10 == 0:
+        s = h.status()
+        print(f"[{time.time() - start:6.1f}s] seeder: peers={s.num_peers} up={s.total_upload} state={s.state}", flush=True)
