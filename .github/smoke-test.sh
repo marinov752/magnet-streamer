@@ -12,7 +12,7 @@ SEEDER_PID=${2:-}
 
 save_logs() { adb logcat -d > "$OUT/logcat.txt"; adb shell dumpsys media_session > "$OUT/media_session.txt"; }
 shot() { adb exec-out screencap -p > "$OUT/$1.png"; }
-fail() { echo "SMOKE TEST FAILED: $*"; save_logs; shot failure; exit 1; }
+fail() { echo "SMOKE TEST FAILED: $*"; save_logs; shot failure; dump_ui > "$OUT/failure-ui.xml"; exit 1; }
 alive() { adb shell pidof $PKG > /dev/null; }
 dump_ui() {
   adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1
@@ -164,11 +164,13 @@ shot 4-downloaded
 
 echo "5b. Shelves"
 adb shell input keyevent KEYCODE_BACK; sleep 2      # book page -> library
-chip=$(wait_for "All ·" 10) || fail "shelf chips missing"
-set -- $(echo "$chip" | grep -o 'bounds="\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]"' | grep -o '[0-9]*')
-CHIP_Y=$(( ($2 + $4) / 2 ))
+wait_for "All ·" 10 > /dev/null || fail "shelf chips missing"
 tap "Listening ·"
 sleep 2
+# Measure the shelf row now: picking a shelf hides "Continue listening" and moves the row up.
+chip=$(wait_for "Listening ·" 10) || fail "Listening shelf chip missing"
+set -- $(echo "$chip" | grep -o 'bounds="\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]"' | head -1 | grep -o '[0-9]*')
+CHIP_Y=$(( ($2 + $4) / 2 ))
 dump_ui | grep -q 'Alpha Book' || fail "playing a book should put it on Listening"
 shot 5b-listening
 node=""
