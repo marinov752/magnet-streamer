@@ -164,6 +164,10 @@ object TorrentEngine {
             // second (default: 60 s) as soon as a read wants pieces again.
             settings.setBoolean(settings_pack.bool_types.close_redundant_connections.swigValue(), false)
             settings.setInteger(settings_pack.int_types.min_reconnect_time.swigValue(), 1)
+            // Dial out over TCP only. uTP connections kept timing out mid-transfer behind NAT (the
+            // emulator's, and mobile carriers' are similar), stalling playback; TCP stayed up.
+            // Peers can still reach us over uTP.
+            settings.setBoolean(settings_pack.bool_types.enable_outgoing_utp.swigValue(), false)
             val params = SessionParams(settings)
             // The default (mmap) backend can report a piece as "have" while its blocks are still
             // being written. The posix backend writes synchronously, so a verified piece is on disk.
