@@ -609,7 +609,7 @@ private fun NameDialog(title: String, initial: String, confirm: String, onDismis
 
 private fun libraryStatus(vm: MainViewModel): String {
     val s = vm.snapshot ?: return "Connecting…"
-    val books = if (vm.booksLoaded) "${vm.books.size} books · " else ""
+    val books = if (vm.booksLoaded) "${booksLabel(vm.books.size)} · " else ""
     val speed = if (s.downloadRate > 0) "↓ ${formatBytes(s.downloadRate.toLong())}/s · " else ""
     return "$books$speed${s.peers} peers"
 }
@@ -1220,7 +1220,7 @@ fun SettingsScreen(vm: MainViewModel) {
             item {
                 StorageRow(
                     title = "Downloaded books",
-                    detail = "${formatBytes(st.downloads)} · ${vm.countIn(Shelf.Downloaded)} books kept for offline listening",
+                    detail = "${formatBytes(st.downloads)} · ${booksLabel(vm.countIn(Shelf.Downloaded))} kept for offline listening",
                     action = "Remove all",
                     enabled = vm.offline.isNotEmpty(),
                 ) { confirm = "Remove all downloaded books? They can still be streamed." to { vm.removeAllDownloads() } }

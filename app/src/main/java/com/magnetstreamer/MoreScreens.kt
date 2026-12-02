@@ -246,7 +246,7 @@ fun DownloadsScreen(vm: MainViewModel, player: Player?, ui: PlayerUi, nowBook: B
                 item {
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 16.dp)) {
                         Text(
-                            "${queue.size} books · ${formatBytes(vm.storage.downloads)}",
+                            "${booksLabel(queue.size)} · ${formatBytes(vm.storage.downloads)}",
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.weight(1f),
                         )
@@ -408,7 +408,7 @@ fun AuthorScreen(vm: MainViewModel, name: String, player: Player?, ui: PlayerUi,
                     Column {
                         Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
-                            "${books.size} books",
+                            booksLabel(books.size),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

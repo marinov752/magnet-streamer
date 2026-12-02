@@ -126,3 +126,5 @@ fun normalizeMagnet(input: String): String? {
     if (Regex("^[0-9a-fA-F]{40}$").matches(text)) return "magnet:?xt=urn:btih:$text"
     return null
 }
+
+fun booksLabel(n: Int): String = if (n == 1) "1 book" else "$n books"
