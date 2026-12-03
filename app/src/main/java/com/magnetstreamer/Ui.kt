@@ -9,6 +9,7 @@ import androidx.activity.compose.BackHandler
 import android.view.HapticFeedbackConstants
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.SharedTransitionScope
@@ -24,7 +25,6 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
-import androidx.compose.animation.using
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.combinedClickable
@@ -243,19 +243,20 @@ fun AppRoot(vm: MainViewModel, player: Player?) {
 }
 
 /** Player slides up and back down; other screens slide a little sideways while fading. */
-private fun screenTransition(from: Screen, to: Screen, forward: Boolean): androidx.compose.animation.ContentTransform {
-    val t = when {
+private fun screenTransition(from: Screen, to: Screen, forward: Boolean): ContentTransform {
+    val (enter, exit) = when {
         to is Screen.Player ->
-            (slideInVertically(tween(380)) { it / 3 } + fadeIn(tween(260))) togetherWith fadeOut(tween(220))
+            (slideInVertically(tween(380)) { it / 3 } + fadeIn(tween(260))) to fadeOut(tween(220))
         from is Screen.Player ->
-            fadeIn(tween(260)) togetherWith (slideOutVertically(tween(340)) { it / 3 } + fadeOut(tween(260)))
+            fadeIn(tween(260)) to (slideOutVertically(tween(340)) { it / 3 } + fadeOut(tween(260)))
         forward ->
-            (slideInHorizontally(tween(320)) { it / 6 } + fadeIn(tween(320))) togetherWith fadeOut(tween(200))
+            (slideInHorizontally(tween(320)) { it / 6 } + fadeIn(tween(320))) to fadeOut(tween(200))
         else ->
-            fadeIn(tween(320)) togetherWith (slideOutHorizontally(tween(320)) { it / 6 } + fadeOut(tween(220)))
+            fadeIn(tween(320)) to (slideOutHorizontally(tween(320)) { it / 6 } + fadeOut(tween(220)))
     }
-    t.targetContentZIndex = if (forward || to is Screen.Player) 1f else -1f
-    return t using SizeTransform(clip = false)
+    // The screen coming in sits on top, except when going back (the old one slides away on top).
+    val z = if (forward || to is Screen.Player) 1f else -1f
+    return ContentTransform(enter, exit, z, SizeTransform(clip = false))
 }
 
 @Composable
