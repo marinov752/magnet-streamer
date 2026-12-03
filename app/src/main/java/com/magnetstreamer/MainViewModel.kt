@@ -2,6 +2,7 @@ package com.magnetstreamer
 
 import android.app.Application
 import android.net.Uri
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -145,6 +146,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Where the cover that opened the current screen sits ("grid", "continue", "mini"), so it can fly. */
     var coverOrigin by mutableStateOf("grid")
 
+    /** The library grid's scroll position, kept while you look at a book and come back. */
+    var libraryGrid by mutableStateOf(LazyGridState())
+        private set
+
+    /** Shelf / category / search the grid was last shown with (to scroll to the top when it changes). */
+    var gridFilter: Any? = null
+
     private var bookByFile: Map<Int, Book> = emptyMap()
     private var pollJob: Job? = null
     private val metaJobs = HashMap<Int, Job>()
@@ -194,6 +202,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         fileProgress = LongArray(0)
         snapshot = null
         meta.clear()
+        libraryGrid = LazyGridState()
+        gridFilter = null
         hash = h
         libraryName = libraries.firstOrNull { it.hash == h }?.name?.takeIf { it != h }
             ?: displayName(magnet) ?: h

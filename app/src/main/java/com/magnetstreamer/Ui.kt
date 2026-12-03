@@ -650,15 +650,29 @@ fun LibraryScreen(vm: MainViewModel, player: Player?, ui: PlayerUi, nowBook: Boo
             LoadingLibrary(vm, Modifier.padding(padding))
             return@Scaffold
         }
+        val grid = vm.libraryGrid
+        val continueBooks = vm.continueListening()
+        val showContinue = continueBooks.isNotEmpty() && vm.query.isBlank() && vm.shelf == Shelf.All && vm.category == null
+        // A different shelf, category or search starts at the top.
+        val filter = Triple(vm.shelf, vm.category, vm.query)
+        LaunchedEffect(filter) {
+            if (vm.gridFilter != null && vm.gridFilter != filter) grid.scrollToItem(0)
+            vm.gridFilter = filter
+        }
+        // The grid keeps its first item in place when "Continue listening" is added above it;
+        // when you are at the top, show the new row instead of leaving it hidden above.
+        LaunchedEffect(showContinue) {
+            if (showContinue && grid.firstVisibleItemIndex <= 1 && grid.firstVisibleItemScrollOffset == 0) grid.scrollToItem(0)
+        }
         LazyVerticalGrid(
             columns = GridCells.Adaptive(minSize = 104.dp),
+            state = grid,
             contentPadding = PaddingValues(12.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
             modifier = Modifier.padding(padding).fillMaxSize(),
         ) {
-            val continueBooks = vm.continueListening()
-            if (continueBooks.isNotEmpty() && vm.query.isBlank() && vm.shelf == Shelf.All && vm.category == null) {
+            if (showContinue) {
                 item(span = { GridItemSpan(maxLineSpan) }, key = "continue") {
                     ContinueListening(vm, continueBooks, player, removeFromContinue)
                 }
