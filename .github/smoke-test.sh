@@ -215,7 +215,8 @@ tap_node "$undo"; sleep 1   # the undo bar stays 10 s
 wait_exact "Continue listening" 10 || fail "undo did not bring the book back"
 
 echo "5e. Mini player: swipe up opens the player, pull down closes it"
-adb shell input swipe 160 610 160 250 200; sleep 2
+# start on the title, above the bottom ~32dp where Android takes swipes up as "go home"
+adb shell input swipe 160 588 160 250 200; sleep 2
 wait_for "Now playing" 10 > /dev/null || fail "swiping up the mini player did not open the player"
 shot 5e-player
 adb shell input swipe 160 200 160 620 250; sleep 2
