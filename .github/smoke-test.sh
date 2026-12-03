@@ -208,10 +208,10 @@ echo "5d. Remove from Continue listening, then undo"
 tap "All ·"
 wait_exact "Continue listening" 10 || fail "no Continue listening row"
 tap_menu "Book options" 0   # Remove from Continue listening
-wait_for "Undo" 5 > /dev/null || fail "no undo after removing from Continue listening"
-dump_ui | grep -q 'text="Continue listening"' && fail "book still in Continue listening"
+undo=$(wait_for "Undo" 5) || fail "no undo after removing from Continue listening"
 shot 5d-removed
-tap "Undo"
+dump_ui | grep -q 'text="Continue listening"' && fail "book still in Continue listening"
+tap_node "$undo"; sleep 1   # the undo bar stays 10 s
 wait_exact "Continue listening" 10 || fail "undo did not bring the book back"
 
 echo "5e. Mini player: swipe up opens the player, pull down closes it"

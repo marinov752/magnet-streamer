@@ -577,7 +577,7 @@ fun LibraryScreen(vm: MainViewModel, player: Player?, ui: PlayerUi, nowBook: Boo
             val result = snackbar.showSnackbar(
                 "\"${vm.titleOf(book)}\" removed from Continue listening",
                 actionLabel = "Undo",
-                duration = SnackbarDuration.Short,
+                duration = SnackbarDuration.Long,
             )
             if (result == SnackbarResult.ActionPerformed) vm.unhideFromContinue(book)
         }
