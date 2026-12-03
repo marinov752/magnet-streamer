@@ -65,7 +65,40 @@ object Prefs {
         prefs(ctx).all.keys.filter { it.startsWith("p_${hash}_") }.forEach { edit.remove(it) }
         prefs(ctx).all.keys.filter { it.startsWith("speed_${hash}_") }.forEach { edit.remove(it) }
         edit.remove("offline_$hash").remove("status_$hash").remove("lists_$hash").remove("bm_$hash")
-            .remove("finished_$hash").remove("dlpaused_$hash").apply()
+            .remove("finished_$hash").remove("dlpaused_$hash").remove("hidden_$hash")
+        if (defaultLibrary(ctx) == hash) edit.remove(KEY_DEFAULT_LIBRARY)
+        edit.apply()
+    }
+
+    private const val KEY_DEFAULT_LIBRARY = "default_library"
+
+    /** The library that opens at launch; null = the one used last. */
+    fun defaultLibrary(ctx: Context): String? = prefs(ctx).getString(KEY_DEFAULT_LIBRARY, null)
+
+    fun setDefaultLibrary(ctx: Context, hash: String?) {
+        val edit = prefs(ctx).edit()
+        if (hash == null) edit.remove(KEY_DEFAULT_LIBRARY) else edit.putString(KEY_DEFAULT_LIBRARY, hash)
+        edit.apply()
+    }
+
+    /** The default library if set, otherwise the one used last. */
+    fun startupLibrary(ctx: Context): LibraryRef? {
+        val all = libraries(ctx)
+        val def = defaultLibrary(ctx)
+        return all.firstOrNull { it.hash == def } ?: all.firstOrNull()
+    }
+
+    // ------------------------------------------------------------------ continue listening
+
+    /** Books taken off "Continue listening" (book id -> when); playing one again brings it back. */
+    fun hiddenFromContinue(ctx: Context, hash: String): Map<Int, Long> =
+        prefs(ctx).getString("hidden_$hash", "")!!.split(',').mapNotNull { e ->
+            val (id, time) = e.split(':').takeIf { it.size == 2 } ?: return@mapNotNull null
+            (id.toIntOrNull() ?: return@mapNotNull null) to (time.toLongOrNull() ?: 0L)
+        }.toMap()
+
+    fun saveHiddenFromContinue(ctx: Context, hash: String, hidden: Map<Int, Long>) {
+        prefs(ctx).edit().putString("hidden_$hash", hidden.entries.joinToString(",") { "${it.key}:${it.value}" }).apply()
     }
 
     // ------------------------------------------------------------------ listening positions

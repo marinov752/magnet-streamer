@@ -68,6 +68,14 @@ find_scrolling() {
   return 1
 }
 scroll_top() { for i in 1 2 3 4 5; do adb shell input swipe 160 200 160 560 150; done; sleep 1; }
+# Waits up to $2 seconds for a node whose whole text is exactly $1.
+wait_exact() {
+  for i in $(seq 1 $(( $2 / 2 ))); do
+    dump_ui | grep -q "text=\"$1\"" && return 0
+    sleep 1
+  done
+  return 1
+}
 app_state() {
   adb shell dumpsys media_session | awk -v p="package=$PKG" 'index($0,p){f=1} f && /state=PlaybackState/{print; exit}'
 }
@@ -155,7 +163,7 @@ tap "Bookmark" 10
 tap "Save" 10
 
 echo "5. Download for offline"
-adb shell input keyevent KEYCODE_BACK; sleep 2      # player -> book page
+adb shell input swipe 160 200 160 620 250; sleep 2  # pull the player down -> book page
 find_scrolling "Bookmarks" 20 || fail "bookmark not shown on the book page"
 scroll_top
 tap "Download"
@@ -196,6 +204,32 @@ adb shell input keyevent KEYCODE_BACK; sleep 2
 tap_menu "Sort" 1   # Author
 wait_for "Alpha Book" 10 > /dev/null || fail "books missing after sorting"
 
+echo "5d. Remove from Continue listening, then undo"
+tap "All ·"
+wait_exact "Continue listening" 10 || fail "no Continue listening row"
+tap_menu "Book options" 0   # Remove from Continue listening
+wait_for "Undo" 5 > /dev/null || fail "no undo after removing from Continue listening"
+dump_ui | grep -q 'text="Continue listening"' && fail "book still in Continue listening"
+shot 5d-removed
+tap "Undo"
+wait_exact "Continue listening" 10 || fail "undo did not bring the book back"
+
+echo "5e. Mini player: swipe up opens the player, pull down closes it"
+adb shell input swipe 160 610 160 250 200; sleep 2
+wait_for "Now playing" 10 > /dev/null || fail "swiping up the mini player did not open the player"
+shot 5e-player
+adb shell input swipe 160 200 160 620 250; sleep 2
+wait_exact "Continue listening" 10 || fail "pulling the player down did not close it"
+
+echo "5f. Default library"
+tap_menu "Menu" 3   # Libraries
+wait_for "Your libraries" 10 > /dev/null || fail "libraries screen missing"
+tap "Make default library"
+wait_for "Opens at launch" 5 > /dev/null || fail "library not marked as default"
+shot 5f-default
+tap "TestLibrary"
+wait_for "Alpha Book" 15 > /dev/null || fail "library did not reopen from the list"
+
 echo "6. Background playback"
 adb shell input keyevent KEYCODE_HOME
 sleep 15
@@ -207,11 +241,14 @@ echo "7. Restart with the seeder gone: library + downloaded book must work offli
 adb shell am force-stop $PKG
 sleep 2
 adb logcat -c
+start=$SECONDS
 adb shell am start -W -n $PKG/.MainActivity || fail "relaunch"
 wait_for "Alpha Book" 20 > /dev/null || {
   adb logcat -d -s MagnetStreamer | tail -20
   fail "library did not reopen from saved state"
 }
+echo "library shown $(( SECONDS - start )) s after launch"
+[ $(( SECONDS - start )) -le 12 ] || fail "library took too long to show at launch"
 shot 5-reopened-offline
 tap "Alpha Book" # the "Continue listening" card plays directly; a grid tile opens the book page
 sleep 3

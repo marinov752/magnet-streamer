@@ -121,6 +121,40 @@ object Library {
 
     private fun metaFile(ctx: Context, hash: String) = File(File(ctx.filesDir, "meta").apply { mkdirs() }, "$hash.json")
 
+    private fun filesCache(ctx: Context, hash: String) = File(File(ctx.filesDir, "library"), "$hash.json")
+
+    /** Saves the torrent's file list so the library shows instantly at the next launch. */
+    fun saveFiles(ctx: Context, hash: String, files: List<TorrentFile>) {
+        val f = filesCache(ctx, hash)
+        if (f.exists()) return // a torrent's files never change
+        runCatching {
+            f.parentFile?.mkdirs()
+            val arr = JSONArray()
+            files.forEach { arr.put(JSONArray().put(it.index).put(it.path).put(it.size)) }
+            val tmp = File(f.path + ".tmp")
+            tmp.writeText(arr.toString())
+            tmp.renameTo(f)
+        }
+    }
+
+    /** The file list saved by [saveFiles], or null if there is none yet. */
+    fun loadFiles(ctx: Context, hash: String): List<TorrentFile>? {
+        val f = filesCache(ctx, hash)
+        if (!f.exists()) return null
+        return runCatching {
+            val arr = JSONArray(f.readText())
+            (0 until arr.length()).map { i ->
+                val a = arr.getJSONArray(i)
+                val path = a.getString(1)
+                TorrentFile(a.getInt(0), path, path.substringAfterLast('/'), a.getLong(2))
+            }
+        }.getOrNull()
+    }
+
+    fun deleteFiles(ctx: Context, hash: String) {
+        filesCache(ctx, hash).delete()
+    }
+
     fun loadMeta(ctx: Context, hash: String): Map<Int, BookMeta> {
         val f = metaFile(ctx, hash)
         if (!f.exists()) return emptyMap()

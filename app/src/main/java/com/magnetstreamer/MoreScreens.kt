@@ -51,6 +51,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -69,7 +70,7 @@ import java.time.format.DateTimeFormatter
 private fun ActionButton(icon: ImageVector, label: String, onClick: () -> Unit) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier.width(64.dp).clickable(onClick = onClick).padding(vertical = 6.dp),
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(onClick = onClick).padding(vertical = 8.dp),
     ) {
         Icon(icon, contentDescription = label, modifier = Modifier.size(22.dp))
         Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -94,7 +95,7 @@ fun PlayerActions(
     var bookmarkAt by remember { mutableStateOf<Pair<Int, Long>?>(null) }
 
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-        Box {
+        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
             ActionButton(AppIcons.Speed, speedLabel(ui.speed)) { speedMenu = true }
             DropdownMenu(expanded = speedMenu, onDismissRequest = { speedMenu = false }) {
                 listOf(0.75f, 0.9f, 1f, 1.1f, 1.25f, 1.5f, 1.75f, 2f, 2.5f, 3f).forEach { s ->
@@ -111,7 +112,7 @@ fun PlayerActions(
                 )
             }
         }
-        Box {
+        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
             val remaining = SleepTimer.remainingMs()
             val label = when {
                 SleepTimer.endOfChapter -> "End of ch."
@@ -139,11 +140,13 @@ fun PlayerActions(
                 )
             }
         }
-        ActionButton(AppIcons.Bookmark, "Bookmark") {
-            val file = PlaybackService.parseMediaId(ui.mediaId)?.second
-            if (file != null) bookmarkAt = file to ui.positionMs
+        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+            ActionButton(AppIcons.Bookmark, "Bookmark") {
+                val file = PlaybackService.parseMediaId(ui.mediaId)?.second
+                if (file != null) bookmarkAt = file to ui.positionMs
+            }
         }
-        Box {
+        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
             ActionButton(AppIcons.Equalizer, "Audio") { audioMenu = true }
             DropdownMenu(expanded = audioMenu, onDismissRequest = { audioMenu = false }) {
                 DropdownMenuItem(
@@ -160,7 +163,9 @@ fun PlayerActions(
             }
         }
         if (segments > 1) {
-            ActionButton(AppIcons.Chapters, if (hasChapters) "Chapters" else "Parts", onChapters)
+            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                ActionButton(AppIcons.Chapters, if (hasChapters) "Chapters" else "Parts", onChapters)
+            }
         }
     }
 

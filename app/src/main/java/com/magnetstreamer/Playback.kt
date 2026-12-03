@@ -46,7 +46,13 @@ object LibraryStore {
     /** Opens the most recent library if the UI hasn't (blocking; call off the main thread). */
     fun ensureLoaded(ctx: Context, timeoutMs: Long = 20_000): Boolean {
         if (hash != null && books.isNotEmpty()) return true
-        val ref = Prefs.libraries(ctx).firstOrNull() ?: return false
+        val ref = Prefs.startupLibrary(ctx) ?: return false
+        // Saved file list: browsable at once; the engine loads the torrent in the background.
+        Library.loadFiles(ctx, ref.hash)?.let { files ->
+            set(ref.hash, Library.buildBooks(files), Library.loadMeta(ctx, ref.hash))
+            kotlin.concurrent.thread(name = "auto-open") { runCatching { TorrentEngine.add(ref.magnet) } }
+            return true
+        }
         val h = runCatching { TorrentEngine.add(ref.magnet) }.getOrNull() ?: return false
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {

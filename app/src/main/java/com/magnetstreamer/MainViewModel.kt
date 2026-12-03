@@ -47,17 +47,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // ------------------------------------------------------------------ navigation
 
-    var stack by mutableStateOf<List<Screen>>(listOf(Screen.Libraries))
+    // With a library to open, start on it (it shows from the saved file list right away).
+    var stack by mutableStateOf<List<Screen>>(
+        listOf(if (Prefs.startupLibrary(app) != null) Screen.Library else Screen.Libraries),
+    )
+        private set
+
+    /** True after [navigate], false after [back]: which way screens slide. */
+    var navigatedForward by mutableStateOf(true)
         private set
     val screen: Screen get() = stack.last()
 
     fun navigate(s: Screen) {
-        if (stack.last() != s) stack = stack + s
+        if (stack.last() == s) return
+        navigatedForward = true
+        stack = stack + s
     }
 
     /** Returns false when there is nothing to go back to (let the system close the app). */
     fun back(): Boolean {
         if (stack.size <= 1) return false
+        navigatedForward = false
         stack = stack.dropLast(1)
         return true
     }
@@ -75,6 +85,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var books by mutableStateOf<List<Book>>(emptyList())
         private set
     var booksLoaded by mutableStateOf(false)
+        private set
+
+    /** Reading the saved book list (a moment at launch); no "getting the list" message then. */
+    var restoring by mutableStateOf(false)
         private set
     val meta = mutableStateMapOf<Int, BookMeta>()
     var fileProgress by mutableStateOf(LongArray(0))
@@ -121,14 +135,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var bookmarks by mutableStateOf<List<Bookmark>>(emptyList())
         private set
+    var defaultLibrary by mutableStateOf(Prefs.defaultLibrary(app))
+        private set
+
+    /** Books taken off "Continue listening" (book id -> when). */
+    var hiddenFromContinue by mutableStateOf<Map<Int, Long>>(emptyMap())
+        private set
+
+    /** Where the cover that opened the current screen sits ("grid", "continue", "mini"), so it can fly. */
+    var coverOrigin by mutableStateOf("grid")
 
     private var bookByFile: Map<Int, Book> = emptyMap()
     private var pollJob: Job? = null
     private val metaJobs = HashMap<Int, Job>()
 
     init {
-        // Reopen the library used last time.
-        libraries.firstOrNull()?.let { openLibrary(it.magnet) }
+        // Open the default library (or the one used last) straight away.
+        Prefs.startupLibrary(app)?.let { openLibrary(it.magnet) }
     }
 
     // ------------------------------------------------------------------ libraries
@@ -140,6 +163,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         viewModelScope.launch {
+            // Show the library at once from what was saved last time (the hash is in the link);
+            // the torrent engine and peers catch up in the background.
+            magnetHash(magnet)?.let { if (it != hash) switchTo(it, magnet) }
             val h = try {
                 withContext(Dispatchers.IO) { TorrentEngine.add(magnet) }
             } catch (e: Exception) {
@@ -147,30 +173,48 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             if (h != hash) {
-                pollJob?.cancel()
-                books = emptyList()
-                categories = emptyList()
-                category = null
-                shelf = Shelf.All
-                booksLoaded = false
-                bookByFile = emptyMap()
-                fileProgress = LongArray(0)
-                snapshot = null
-                meta.clear()
-                meta.putAll(withContext(Dispatchers.IO) { Library.loadMeta(ctx, h) })
+                switchTo(h, magnet)
+            } else {
+                Prefs.touchLibrary(ctx, h, magnet, libraryName)
+                libraries = Prefs.libraries(ctx)
+                stack = listOf(Screen.Library)
             }
-            hash = h
-            libraryName = libraries.firstOrNull { it.hash == h }?.name?.takeIf { it != h }
-                ?: displayName(magnet) ?: h
-            Prefs.touchLibrary(ctx, h, magnet, libraryName)
-            libraries = Prefs.libraries(ctx)
-            offline = Prefs.offlineFiles(ctx, h)
-            lists = Prefs.lists(ctx, h)
-            bookmarks = Prefs.bookmarks(ctx, h)
-            pausedDownloads = Prefs.pausedDownloads(ctx, h)
-            refreshPositions()
-            stack = listOf(Screen.Library)
             poll(h)
+        }
+    }
+
+    private suspend fun switchTo(h: String, magnet: String) {
+        pollJob?.cancel()
+        books = emptyList()
+        categories = emptyList()
+        category = null
+        shelf = Shelf.All
+        booksLoaded = false
+        bookByFile = emptyMap()
+        fileProgress = LongArray(0)
+        snapshot = null
+        meta.clear()
+        hash = h
+        libraryName = libraries.firstOrNull { it.hash == h }?.name?.takeIf { it != h }
+            ?: displayName(magnet) ?: h
+        Prefs.touchLibrary(ctx, h, magnet, libraryName)
+        libraries = Prefs.libraries(ctx)
+        offline = Prefs.offlineFiles(ctx, h)
+        lists = Prefs.lists(ctx, h)
+        bookmarks = Prefs.bookmarks(ctx, h)
+        pausedDownloads = Prefs.pausedDownloads(ctx, h)
+        hiddenFromContinue = Prefs.hiddenFromContinue(ctx, h)
+        refreshPositions()
+        navigatedForward = true
+        stack = listOf(Screen.Library)
+        restoring = true
+        try {
+            val (savedMeta, savedFiles) = withContext(Dispatchers.IO) { Library.loadMeta(ctx, h) to Library.loadFiles(ctx, h) }
+            if (h != hash) return
+            meta.putAll(savedMeta)
+            if (savedFiles != null && !booksLoaded) showBooks(h, savedFiles, libraryName)
+        } finally {
+            restoring = false
         }
     }
 
@@ -197,11 +241,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun loadBooks(h: String, name: String) {
-        val built = withContext(Dispatchers.Default) {
+        val files = withContext(Dispatchers.Default) {
             val handle = TorrentEngine.find(h) ?: return@withContext null
             val ti = handle.torrentFile() ?: return@withContext null
-            Library.buildBooks(TorrentEngine.files(ti))
+            TorrentEngine.files(ti)
         } ?: return
+        withContext(Dispatchers.IO) { Library.saveFiles(ctx, h, files) }
+        showBooks(h, files, name)
+        if (h != hash) return
+        Prefs.renameLibrary(ctx, h, name)
+        libraries = Prefs.libraries(ctx)
+    }
+
+    private suspend fun showBooks(h: String, files: List<TorrentFile>, name: String) {
+        val built = withContext(Dispatchers.Default) { Library.buildBooks(files) }
         if (h != hash) return
         books = built
         bookByFile = built.flatMap { b -> b.files.map { it.index to b } }.toMap()
@@ -211,8 +264,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (category != null && categories.none { it.first == category }) category = null
         booksLoaded = true
         libraryName = name
-        Prefs.renameLibrary(ctx, h, name)
-        libraries = Prefs.libraries(ctx)
     }
 
     fun removeLibrary(ref: LibraryRef, player: Player?) {
@@ -222,6 +273,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         Prefs.removeLibrary(ctx, ref.hash)
         libraries = Prefs.libraries(ctx)
+        defaultLibrary = Prefs.defaultLibrary(ctx)
+        Library.deleteFiles(ctx, ref.hash)
         if (ref.hash == hash) {
             pollJob?.cancel()
             hash = null
@@ -233,7 +286,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun showLibraries() {
+        navigatedForward = true
         stack = listOf(Screen.Libraries)
+    }
+
+    /** Makes [ref] the library that opens at launch, or clears that when it already is. */
+    fun toggleDefaultLibrary(ref: LibraryRef) {
+        val new = if (defaultLibrary == ref.hash) null else ref.hash
+        Prefs.setDefaultLibrary(ctx, new)
+        defaultLibrary = new
+        message = if (new != null) "\"${ref.name}\" opens at launch" else "Opens the library used last at launch"
     }
 
     fun changeSmartRewind(on: Boolean) {
@@ -334,9 +396,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         sortMode = Prefs.sortMode(ctx)
         cacheLimitMb = Prefs.cacheLimitMb(ctx)
         wifiOnlyDownloads = Prefs.wifiOnlyDownloads(ctx)
+        defaultLibrary = Prefs.defaultLibrary(ctx)
         hash = null
         message = "Backup restored"
-        libraries.firstOrNull()?.let { openLibrary(it.magnet) } ?: run { stack = listOf(Screen.Libraries) }
+        Prefs.startupLibrary(ctx)?.let { openLibrary(it.magnet) } ?: run { stack = listOf(Screen.Libraries) }
     }
 
     fun changeCoversOnMobile(on: Boolean) {
@@ -462,7 +525,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun continueListening(): List<Book> =
         positions.mapNotNull { bookByFile[it.fileIndex] }.distinctBy { it.id }
-            .filter { statuses[it.id] != BookStatus.FINISHED }.take(12)
+            .filter { statuses[it.id] != BookStatus.FINISHED && it.id !in hiddenFromContinue }.take(12)
+
+    /** Takes a book off "Continue listening" until it is played again. */
+    fun hideFromContinue(book: Book) {
+        val h = hash ?: return
+        hiddenFromContinue = hiddenFromContinue + (book.id to System.currentTimeMillis())
+        Prefs.saveHiddenFromContinue(ctx, h, hiddenFromContinue)
+    }
+
+    fun unhideFromContinue(book: Book) {
+        val h = hash ?: return
+        if (book.id !in hiddenFromContinue) return
+        hiddenFromContinue = hiddenFromContinue - book.id
+        Prefs.saveHiddenFromContinue(ctx, h, hiddenFromContinue)
+    }
 
     fun toggleOffline(book: Book) {
         val h = hash ?: return
@@ -567,6 +644,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (statuses[book.id] != BookStatus.LISTENING &&
             (statuses[book.id] != BookStatus.FINISHED || positionMs == null)
         ) setStatus(book, BookStatus.LISTENING)
+        unhideFromContinue(book)
         LibraryStore.meta = HashMap(meta)
         val (startIndex, startPos) = Playlists.start(ctx, h, book, fileIndex, positionMs)
         player.setMediaItems(Playlists.items(ctx, h, book), startIndex, startPos)

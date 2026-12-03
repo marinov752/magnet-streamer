@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalMaterial3Api::class)
+@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalSharedTransitionApi::class, ExperimentalFoundationApi::class)
 
 package com.magnetstreamer
 
@@ -6,11 +6,34 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.BackHandler
+import android.view.HapticFeedbackConstants
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionLayout
+import androidx.compose.animation.SharedTransitionScope
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -24,6 +47,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -49,6 +73,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.Star as StarOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Checkbox
@@ -65,6 +91,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
@@ -73,6 +100,10 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -80,6 +111,9 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
@@ -100,16 +134,21 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.common.C
 import androidx.media3.common.Player
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.roundToInt
 
 // ====================================================================== player state
 
@@ -186,44 +225,92 @@ fun AppRoot(vm: MainViewModel, player: Player?) {
     LaunchedEffect(ui.mediaId, ui.isPlaying) { vm.refreshPositions() }
     BackHandler(enabled = vm.stack.size > 1) { vm.back() }
 
-    AnimatedContent(
-        targetState = vm.screen,
-        transitionSpec = { fadeIn() togetherWith fadeOut() },
-        label = "screen",
-    ) { screen ->
-        when (screen) {
-            Screen.Libraries -> LibrariesScreen(vm, player)
-            Screen.Library -> LibraryScreen(vm, player, ui, nowBook)
-            is Screen.BookDetail -> {
-                val book = vm.book(screen.bookId)
-                if (book != null) BookScreen(vm, book, player, ui, nowBook)
-                else LaunchedEffect(Unit) { vm.back() }
-            }
-            Screen.Settings -> SettingsScreen(vm)
-            Screen.Downloads -> DownloadsScreen(vm, player, ui, nowBook)
-            Screen.Stats -> StatsScreen(vm)
-            is Screen.Author -> AuthorScreen(vm, screen.name, player, ui, nowBook)
-            Screen.Player -> {
-                if (nowBook != null && player != null) PlayerScreen(vm, nowBook, player, ui)
-                else LaunchedEffect(Unit) { vm.back() }
+    // Covers fly between the grid, the book page, the player and the mini player.
+    SharedTransitionLayout {
+        CompositionLocalProvider(LocalSharedTransition provides this) {
+            AnimatedContent(
+                targetState = vm.screen,
+                transitionSpec = { screenTransition(initialState, targetState, vm.navigatedForward) },
+                label = "screen",
+            ) { screen ->
+                CompositionLocalProvider(LocalScreenAnimation provides this) {
+                    ScreenContent(vm, screen, player, ui, nowBook)
+                }
             }
         }
     }
 }
 
+/** Player slides up and back down; other screens slide a little sideways while fading. */
+private fun screenTransition(from: Screen, to: Screen, forward: Boolean): androidx.compose.animation.ContentTransform {
+    val t = when {
+        to is Screen.Player ->
+            (slideInVertically(tween(380)) { it / 3 } + fadeIn(tween(260))) togetherWith fadeOut(tween(220))
+        from is Screen.Player ->
+            fadeIn(tween(260)) togetherWith (slideOutVertically(tween(340)) { it / 3 } + fadeOut(tween(260)))
+        forward ->
+            (slideInHorizontally(tween(320)) { it / 6 } + fadeIn(tween(320))) togetherWith fadeOut(tween(200))
+        else ->
+            fadeIn(tween(320)) togetherWith (slideOutHorizontally(tween(320)) { it / 6 } + fadeOut(tween(220)))
+    }
+    t.targetContentZIndex = if (forward || to is Screen.Player) 1f else -1f
+    return t using SizeTransform(clip = false)
+}
+
+@Composable
+private fun ScreenContent(vm: MainViewModel, screen: Screen, player: Player?, ui: PlayerUi, nowBook: Book?) {
+    when (screen) {
+        Screen.Libraries -> LibrariesScreen(vm, player)
+        Screen.Library -> LibraryScreen(vm, player, ui, nowBook)
+        is Screen.BookDetail -> {
+            val book = vm.book(screen.bookId)
+            if (book != null) BookScreen(vm, book, player, ui, nowBook)
+            else LaunchedEffect(Unit) { vm.back() }
+        }
+        Screen.Settings -> SettingsScreen(vm)
+        Screen.Downloads -> DownloadsScreen(vm, player, ui, nowBook)
+        Screen.Stats -> StatsScreen(vm)
+        is Screen.Author -> AuthorScreen(vm, screen.name, player, ui, nowBook)
+        Screen.Player -> {
+            if (nowBook != null && player != null) PlayerScreen(vm, nowBook, player, ui)
+            else LaunchedEffect(Unit) { vm.back() }
+        }
+    }
+}
+
+private val LocalSharedTransition = compositionLocalOf<SharedTransitionScope?> { null }
+private val LocalScreenAnimation = compositionLocalOf<AnimatedVisibilityScope?> { null }
+
+/** Shared-element key of a book's cover; the book page and the player always use it. */
+internal fun coverKey(book: Book) = "cover-${book.id}"
+
 // ====================================================================== shared pieces
 
 @Composable
-fun BookCover(vm: MainViewModel, book: Book, modifier: Modifier = Modifier, corner: Dp = 10.dp) {
+fun BookCover(vm: MainViewModel, book: Book, modifier: Modifier = Modifier, corner: Dp = 10.dp, sharedKey: String? = null) {
     val context = LocalContext.current
     val hash = vm.hash ?: return
+    val shared = LocalSharedTransition.current
+    val animation = LocalScreenAnimation.current
+    val flying = if (sharedKey != null && shared != null && animation != null) {
+        with(shared) {
+            Modifier.sharedElement(
+                rememberSharedContentState(sharedKey),
+                animation,
+                clipInOverlayDuringTransition = OverlayClip(RoundedCornerShape(corner)),
+            )
+        }
+    } else {
+        Modifier
+    }
     var image by remember(hash, book.id, vm.coverVersion) { mutableStateOf(Covers.cached(hash, book.id)) }
     LaunchedEffect(hash, book.id, vm.coversOnMobile, vm.coverVersion) {
         if (image == null) image = Covers.load(context, hash, book)
     }
     val title = vm.titleOf(book)
     Box(
-        modifier = modifier
+        modifier = flying
+            .then(modifier)
             .clip(RoundedCornerShape(corner))
             .background(placeholderColor(title)),
         contentAlignment = Alignment.Center,
@@ -252,6 +339,28 @@ private fun placeholderColor(title: String): Color {
 private fun initials(title: String): String =
     title.split(' ', '-', '_', '.').filter { it.isNotBlank() && it[0].isLetterOrDigit() }
         .take(2).joinToString("") { it.take(1).uppercase() }.ifEmpty { "♪" }
+
+/** Play and pause icons morph into each other. */
+@Composable
+internal fun PlayPauseIcon(playing: Boolean, size: Dp) {
+    AnimatedContent(
+        targetState = playing,
+        transitionSpec = {
+            (scaleIn(tween(220), initialScale = 0.5f) + fadeIn(tween(220))) togetherWith
+                (scaleOut(tween(180), targetScale = 0.5f) + fadeOut(tween(180)))
+        },
+        label = "playPause",
+    ) { p ->
+        Icon(if (p) AppIcons.Pause else AppIcons.Play, "Play/pause", Modifier.size(size))
+    }
+}
+
+/** A light tap felt on buttons that control playback. */
+@Composable
+internal fun rememberTap(): () -> Unit {
+    val view = LocalView.current
+    return remember(view) { { view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP); Unit } }
+}
 
 internal fun speedLabel(speed: Float) =
     String.format(Locale.US, "%.2f", speed).trimEnd('0').trimEnd('.') + "×"
@@ -290,13 +399,29 @@ private fun positionIn(vm: MainViewModel, book: Book, ui: PlayerUi): Position {
 // ====================================================================== mini player
 
 @Composable
-fun MiniPlayer(vm: MainViewModel, player: Player?, ui: PlayerUi, book: Book?) {
+fun MiniPlayer(vm: MainViewModel, player: Player?, ui: PlayerUi, book: Book?, coverShared: Boolean = true) {
     if (book == null || player == null) return
     val pos = positionIn(vm, book, ui)
+    val tap = rememberTap()
+    val swipe = with(LocalDensity.current) { 32.dp.toPx() }
+    var dragged by remember { mutableFloatStateOf(0f) }
+    val open = {
+        vm.coverOrigin = "mini"
+        vm.navigate(Screen.Player)
+    }
     Surface(
         tonalElevation = 6.dp,
         shadowElevation = 8.dp,
-        modifier = Modifier.fillMaxWidth().clickable { vm.navigate(Screen.Player) },
+        modifier = Modifier
+            .fillMaxWidth()
+            // Swipe up (or tap) to open the full player.
+            .draggable(
+                orientation = Orientation.Vertical,
+                state = rememberDraggableState { dragged += it },
+                onDragStarted = { dragged = 0f },
+                onDragStopped = { velocity -> if (dragged < -swipe || velocity < -900f) open() },
+            )
+            .clickable { open() },
     ) {
         Column(Modifier.windowInsetsPadding(WindowInsets.navigationBars)) {
             LinearProgressIndicator(
@@ -304,7 +429,10 @@ fun MiniPlayer(vm: MainViewModel, player: Player?, ui: PlayerUi, book: Book?) {
                 modifier = Modifier.fillMaxWidth().height(2.dp),
             )
             Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                BookCover(vm, book, Modifier.size(48.dp), corner = 6.dp)
+                BookCover(
+                    vm, book, Modifier.size(48.dp), corner = 6.dp,
+                    sharedKey = if (coverShared && vm.coverOrigin == "mini") coverKey(book) else null,
+                )
                 Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                     Text(vm.titleOf(book), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(
@@ -315,10 +443,10 @@ fun MiniPlayer(vm: MainViewModel, player: Player?, ui: PlayerUi, book: Book?) {
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                IconButton(onClick = { player.seekBack() }) { IconWithLabel(AppIcons.Replay, "30", 26.dp) }
-                IconButton(onClick = { if (ui.isPlaying) player.pause() else player.play() }) {
+                IconButton(onClick = { tap(); player.seekBack() }) { IconWithLabel(AppIcons.Replay, "30", 26.dp) }
+                IconButton(onClick = { tap(); if (ui.isPlaying) player.pause() else player.play() }) {
                     if (ui.buffering && ui.isPlaying.not()) CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
-                    else Icon(if (ui.isPlaying) AppIcons.Pause else AppIcons.Play, "Play/pause", Modifier.size(30.dp))
+                    else PlayPauseIcon(ui.isPlaying, 30.dp)
                 }
             }
         }
@@ -373,12 +501,37 @@ fun LibrariesScreen(vm: MainViewModel, player: Player?) {
                         leadingContent = { Icon(AppIcons.Library, null) },
                         headlineContent = { Text(ref.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
                         supportingContent = {
-                            Text(if (ref.hash == vm.hash) "Open now" else ref.hash.take(12) + "…")
+                            Text(
+                                listOfNotNull(
+                                    "Opens at launch".takeIf { ref.hash == vm.defaultLibrary },
+                                    "Open now".takeIf { ref.hash == vm.hash },
+                                ).joinToString(" · ").ifEmpty { ref.hash.take(12) + "…" },
+                            )
                         },
                         trailingContent = {
-                            IconButton(onClick = { confirmRemove = ref }) { Icon(Icons.Default.Delete, "Remove") }
+                            Row {
+                                val isDefault = ref.hash == vm.defaultLibrary
+                                IconButton(onClick = { vm.toggleDefaultLibrary(ref) }) {
+                                    Icon(
+                                        if (isDefault) Icons.Filled.Star else Icons.Outlined.StarOutline,
+                                        if (isDefault) "Default library" else "Make default library",
+                                        tint = if (isDefault) MaterialTheme.colorScheme.primary else LocalContentColor.current,
+                                    )
+                                }
+                                IconButton(onClick = { confirmRemove = ref }) { Icon(Icons.Default.Delete, "Remove") }
+                            }
                         },
                         modifier = Modifier.clickable { vm.openLibrary(ref.magnet) },
+                    )
+                }
+            }
+            if (vm.libraries.isNotEmpty()) {
+                item {
+                    Text(
+                        "★ = the library that opens when the app starts (otherwise the one used last).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 8.dp),
                     )
                 }
             }
@@ -413,6 +566,20 @@ fun LibraryScreen(vm: MainViewModel, player: Player?, ui: PlayerUi, nowBook: Boo
     var searching by rememberSaveable { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     val visible by remember { derivedStateOf { vm.visibleBooks() } }
+    val snackbar = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    val removeFromContinue: (Book) -> Unit = { book ->
+        vm.hideFromContinue(book)
+        scope.launch {
+            snackbar.currentSnackbarData?.dismiss()
+            val result = snackbar.showSnackbar(
+                "\"${vm.titleOf(book)}\" removed from Continue listening",
+                actionLabel = "Undo",
+                duration = SnackbarDuration.Short,
+            )
+            if (result == SnackbarResult.ActionPerformed) vm.unhideFromContinue(book)
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -475,6 +642,7 @@ fun LibraryScreen(vm: MainViewModel, player: Player?, ui: PlayerUi, nowBook: Boo
             )
         },
         bottomBar = { MiniPlayer(vm, player, ui, nowBook) },
+        snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
         if (!vm.booksLoaded) {
             LoadingLibrary(vm, Modifier.padding(padding))
@@ -490,7 +658,7 @@ fun LibraryScreen(vm: MainViewModel, player: Player?, ui: PlayerUi, nowBook: Boo
             val continueBooks = vm.continueListening()
             if (continueBooks.isNotEmpty() && vm.query.isBlank() && vm.shelf == Shelf.All && vm.category == null) {
                 item(span = { GridItemSpan(maxLineSpan) }, key = "continue") {
-                    ContinueListening(vm, continueBooks, player)
+                    ContinueListening(vm, continueBooks, player, removeFromContinue)
                 }
             }
             item(span = { GridItemSpan(maxLineSpan) }, key = "filters") {
@@ -616,6 +784,7 @@ private fun libraryStatus(vm: MainViewModel): String {
 
 @Composable
 private fun LoadingLibrary(vm: MainViewModel, modifier: Modifier) {
+    if (vm.restoring) return // the saved list shows in a moment
     val s = vm.snapshot
     Column(
         modifier = modifier.fillMaxSize().padding(32.dp),
@@ -640,9 +809,17 @@ private fun LoadingLibrary(vm: MainViewModel, modifier: Modifier) {
 internal fun BookTile(vm: MainViewModel, book: Book, onClick: () -> Unit) {
     val listened = vm.listened(book)
     val offline = vm.isOffline(book)
-    Column(Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClick = onClick)) {
+    Column(
+        Modifier.clip(RoundedCornerShape(10.dp)).clickable {
+            vm.coverOrigin = "grid"
+            onClick()
+        },
+    ) {
         Box {
-            BookCover(vm, book, Modifier.fillMaxWidth().aspectRatio(1f))
+            BookCover(
+                vm, book, Modifier.fillMaxWidth().aspectRatio(1f),
+                sharedKey = if (vm.coverOrigin == "grid") coverKey(book) else null,
+            )
             if (offline) {
                 val done = vm.downloaded(book)
                 Box(
@@ -701,19 +878,27 @@ internal fun BookTile(vm: MainViewModel, book: Book, onClick: () -> Unit) {
 }
 
 @Composable
-private fun ContinueListening(vm: MainViewModel, books: List<Book>, player: Player?) {
+private fun ContinueListening(vm: MainViewModel, books: List<Book>, player: Player?, onRemove: (Book) -> Unit) {
     Column {
         Text("Continue listening", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(bottom = 8.dp))
         LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             items(books, key = { it.id }) { book ->
+                var menu by remember { mutableStateOf(false) }
                 Column(
-                    Modifier.width(132.dp).clip(RoundedCornerShape(10.dp)).clickable {
-                        vm.play(player, book)
-                        vm.navigate(Screen.Player)
-                    },
+                    Modifier.width(132.dp).animateItem().clip(RoundedCornerShape(10.dp)).combinedClickable(
+                        onClick = {
+                            vm.coverOrigin = "continue"
+                            vm.play(player, book)
+                            vm.navigate(Screen.Player)
+                        },
+                        onLongClick = { menu = true },
+                    ),
                 ) {
                     Box {
-                        BookCover(vm, book, Modifier.size(132.dp))
+                        BookCover(
+                            vm, book, Modifier.size(132.dp),
+                            sharedKey = if (vm.coverOrigin == "continue") coverKey(book) else null,
+                        )
                         Box(
                             Modifier.align(Alignment.Center).size(44.dp)
                                 .background(Color.Black.copy(alpha = 0.45f), CircleShape),
@@ -724,13 +909,41 @@ private fun ContinueListening(vm: MainViewModel, books: List<Book>, player: Play
                         progress = { vm.listened(book) },
                         modifier = Modifier.fillMaxWidth().padding(top = 6.dp).height(3.dp),
                     )
-                    Text(
-                        vm.titleOf(book),
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(top = 4.dp),
-                    )
+                    Row(verticalAlignment = Alignment.Top) {
+                        Text(
+                            vm.titleOf(book),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).padding(top = 4.dp),
+                        )
+                        Box {
+                            IconButton(onClick = { menu = true }, modifier = Modifier.size(28.dp)) {
+                                Icon(Icons.Default.MoreVert, "Book options", Modifier.size(18.dp))
+                            }
+                            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                                DropdownMenuItem(
+                                    text = { Text("Remove from Continue listening") },
+                                    leadingIcon = { Icon(Icons.Default.Close, null) },
+                                    onClick = { menu = false; onRemove(book) },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Mark as finished") },
+                                    leadingIcon = { Icon(AppIcons.Downloaded, null) },
+                                    onClick = { menu = false; vm.setStatus(book, BookStatus.FINISHED) },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Book details") },
+                                    leadingIcon = { Icon(AppIcons.Library, null) },
+                                    onClick = {
+                                        menu = false
+                                        vm.coverOrigin = "continue"
+                                        vm.navigate(Screen.BookDetail(book.id))
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -759,12 +972,15 @@ fun BookScreen(vm: MainViewModel, book: Book, player: Player?, ui: PlayerUi, now
                 },
             )
         },
-        bottomBar = { MiniPlayer(vm, player, ui, nowBook) },
+        bottomBar = { MiniPlayer(vm, player, ui, nowBook, coverShared = nowBook?.id != book.id) },
     ) { padding ->
         LazyColumn(Modifier.padding(padding).fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
             item {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    BookCover(vm, book, Modifier.widthIn(max = 260.dp).fillMaxWidth(0.7f).aspectRatio(1f), corner = 14.dp)
+                    BookCover(
+                        vm, book, Modifier.widthIn(max = 260.dp).fillMaxWidth(0.7f).aspectRatio(1f), corner = 14.dp,
+                        sharedKey = coverKey(book),
+                    )
                     Spacer(Modifier.height(20.dp))
                     book.category?.let {
                         Text(
@@ -1028,27 +1244,9 @@ fun PlayerScreen(vm: MainViewModel, book: Book, player: Player, ui: PlayerUi) {
     LaunchedEffect(book.id) { vm.loadBookMeta(book) }
     val pos = positionIn(vm, book, ui)
     val chapters = if (book.files.size == 1) vm.meta[book.id]?.chapters.orEmpty() else emptyList()
-    var dragging by remember { mutableStateOf<Float?>(null) }
-    var speedMenu by remember { mutableStateOf(false) }
-    var sleepMenu by remember { mutableStateOf(false) }
     var showChapters by remember { mutableStateOf(false) }
-
-    fun previous() {
-        when {
-            chapters.size > 1 -> {
-                val restart = ui.positionMs - pos.segmentStart > 3_000 || pos.index == 0
-                player.seekTo(if (restart) pos.segmentStart else chapters[pos.index - 1].startMs)
-            }
-            else -> player.seekToPrevious()
-        }
-    }
-
-    fun next() {
-        when {
-            chapters.size > 1 -> chapters.getOrNull(pos.index + 1)?.let { player.seekTo(it.startMs) }
-            else -> player.seekToNext()
-        }
-    }
+    val closeDistance = with(LocalDensity.current) { 120.dp.toPx() }
+    var dragY by remember { mutableFloatStateOf(0f) }
 
     Scaffold(
         topBar = {
@@ -1067,110 +1265,66 @@ fun PlayerScreen(vm: MainViewModel, book: Book, player: Player, ui: PlayerUi) {
                 },
             )
         },
-    ) { padding ->
-        Column(
-            Modifier.padding(padding).fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 28.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Spacer(Modifier.height(8.dp))
-            BookCover(vm, book, Modifier.widthIn(max = 340.dp).fillMaxWidth().aspectRatio(1f), corner = 18.dp)
-            Spacer(Modifier.height(24.dp))
-            Text(
-                vm.titleOf(book),
-                style = MaterialTheme.typography.titleLarge,
-                textAlign = TextAlign.Center,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Cast.deviceName(LocalContext.current)?.let { device ->
-                Text(
-                    "Casting to $device",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(bottom = 2.dp),
-                )
-            }
-            Text(
-                listOfNotNull(pos.label, vm.authorOf(book).takeIf { pos.label == null }).joinToString(" · "),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.primary,
-                textAlign = TextAlign.Center,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 4.dp),
-            )
-
-            Spacer(Modifier.height(16.dp))
-            val segmentLength = (pos.segmentEnd - pos.segmentStart).toFloat()
-            val inSegment = (ui.positionMs - pos.segmentStart).coerceIn(0L, pos.segmentEnd - pos.segmentStart).toFloat()
-            Slider(
-                value = dragging ?: inSegment,
-                onValueChange = { dragging = it },
-                onValueChangeFinished = {
-                    dragging?.let { player.seekTo(pos.segmentStart + it.toLong()) }
-                    dragging = null
+        // Pull the player down to close it.
+        modifier = Modifier
+            .offset { IntOffset(0, dragY.roundToInt()) }
+            .draggable(
+                orientation = Orientation.Vertical,
+                state = rememberDraggableState { dragY = (dragY + it).coerceAtLeast(0f) },
+                onDragStopped = { velocity ->
+                    if (dragY > closeDistance || velocity > 2500f) vm.back()
+                    else animate(dragY, 0f, animationSpec = tween(220)) { v, _ -> dragY = v }
                 },
-                valueRange = 0f..maxOf(segmentLength, 1f),
-            )
-            Row(Modifier.fillMaxWidth()) {
-                Text(formatDuration((dragging ?: inSegment).toLong()), style = MaterialTheme.typography.labelSmall)
-                Spacer(Modifier.weight(1f))
-                if (pos.count > 1) {
-                    Text(
-                        "${if (chapters.size > 1) "Chapter" else "Part"} ${pos.index + 1} of ${pos.count}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.weight(1f))
-                }
-                Text(
-                    "-" + formatDuration(((segmentLength - (dragging ?: inSegment)) / maxOf(ui.speed, 0.1f)).toLong()),
-                    style = MaterialTheme.typography.labelSmall,
-                )
+            ),
+    ) { padding ->
+        BoxWithConstraints(Modifier.padding(padding).fillMaxSize()) {
+            val wide = maxWidth > maxHeight && maxWidth >= 520.dp
+            val cramped = !wide && maxHeight < 440.dp
+            val cover: @Composable (Modifier) -> Unit = { m ->
+                BookCover(vm, book, m, corner = 18.dp, sharedKey = coverKey(book))
             }
-
-            Spacer(Modifier.height(12.dp))
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = { previous() }) { Icon(AppIcons.SkipPrevious, "Previous", Modifier.size(32.dp)) }
-                IconButton(onClick = { player.seekBack() }, modifier = Modifier.size(56.dp)) { IconWithLabel(AppIcons.Replay, "30", 38.dp) }
-                FilledIconButton(
-                    onClick = { if (ui.isPlaying) player.pause() else player.play() },
-                    modifier = Modifier.size(76.dp),
-                    colors = IconButtonDefaults.filledIconButtonColors(),
+            val details: @Composable () -> Unit = {
+                PlayerDetails(vm, book, player, ui, pos, chapters) { showChapters = true }
+            }
+            when {
+                // Landscape / tablets: cover on the left, everything else on the right.
+                wide -> Row(
+                    Modifier.fillMaxSize().padding(horizontal = 24.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(28.dp),
                 ) {
-                    if (ui.buffering && !ui.isPlaying) {
-                        CircularProgressIndicator(Modifier.size(32.dp), color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 3.dp)
-                    } else {
-                        Icon(if (ui.isPlaying) AppIcons.Pause else AppIcons.Play, "Play/pause", Modifier.size(42.dp))
+                    Box(Modifier.weight(0.42f).fillMaxHeight().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
+                        cover(Modifier.sizeIn(maxWidth = 440.dp, maxHeight = 440.dp).aspectRatio(1f, matchHeightConstraintsFirst = true))
+                    }
+                    BoxWithConstraints(Modifier.weight(0.58f).fillMaxHeight()) {
+                        Column(
+                            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).heightIn(min = maxHeight),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) { details() }
                     }
                 }
-                IconButton(onClick = { player.seekForward() }, modifier = Modifier.size(56.dp)) { IconWithLabel(AppIcons.Forward, "30", 38.dp) }
-                IconButton(onClick = { next() }) { Icon(AppIcons.SkipNext, "Next", Modifier.size(32.dp)) }
+                // Very short screens: small cover, and the page scrolls.
+                cramped -> Column(
+                    Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    cover(Modifier.padding(vertical = 8.dp).size(120.dp))
+                    details()
+                    Spacer(Modifier.height(16.dp))
+                }
+                // Phones: the cover takes whatever room the controls leave, so nothing is cut off.
+                else -> Column(
+                    Modifier.fillMaxSize().padding(horizontal = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Box(Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                        cover(Modifier.sizeIn(maxWidth = 380.dp, maxHeight = 380.dp).aspectRatio(1f))
+                    }
+                    details()
+                    Spacer(Modifier.height(16.dp))
+                }
             }
-            if (ui.buffering) {
-                Text(
-                    "Buffering… ${vm.snapshot?.let { "↓ ${formatBytes(it.downloadRate.toLong())}/s · ${it.peers} peers" } ?: ""}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            Spacer(Modifier.height(12.dp))
-            PlayerActions(
-                vm = vm,
-                book = book,
-                player = player,
-                ui = ui,
-                segmentEndMs = pos.segmentEnd,
-                hasChapters = chapters.size > 1,
-                segments = pos.count,
-                onChapters = { showChapters = true },
-            )
-            Spacer(Modifier.height(24.dp))
         }
     }
 
@@ -1197,6 +1351,156 @@ fun PlayerScreen(vm: MainViewModel, book: Book, player: Player, ui: PlayerUi) {
             }
         }
     }
+}
+
+/** Title, chapter, seek bar, controls and actions of the full player. */
+@Composable
+private fun PlayerDetails(
+    vm: MainViewModel,
+    book: Book,
+    player: Player,
+    ui: PlayerUi,
+    pos: Position,
+    chapters: List<Chapter>,
+    onChapters: () -> Unit,
+) {
+    val tap = rememberTap()
+    var dragging by remember { mutableStateOf<Float?>(null) }
+
+    fun previous() {
+        tap()
+        when {
+            chapters.size > 1 -> {
+                val restart = ui.positionMs - pos.segmentStart > 3_000 || pos.index == 0
+                player.seekTo(if (restart) pos.segmentStart else chapters[pos.index - 1].startMs)
+            }
+            else -> player.seekToPrevious()
+        }
+    }
+
+    fun next() {
+        tap()
+        when {
+            chapters.size > 1 -> chapters.getOrNull(pos.index + 1)?.let { player.seekTo(it.startMs) }
+            else -> player.seekToNext()
+        }
+    }
+
+    Text(
+        vm.titleOf(book),
+        style = MaterialTheme.typography.titleLarge,
+        textAlign = TextAlign.Center,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+    )
+    Cast.deviceName(LocalContext.current)?.let { device ->
+        Text(
+            "Casting to $device",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(bottom = 2.dp),
+        )
+    }
+    // The chapter name slides when it changes.
+    AnimatedContent(
+        targetState = listOfNotNull(pos.label, vm.authorOf(book).takeIf { pos.label == null }).joinToString(" · "),
+        transitionSpec = {
+            (slideInVertically(tween(250)) { it / 2 } + fadeIn(tween(250))) togetherWith
+                (slideOutVertically(tween(200)) { -it / 2 } + fadeOut(tween(200)))
+        },
+        label = "chapter",
+    ) { line ->
+        Text(
+            line,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.primary,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+        )
+    }
+
+    Spacer(Modifier.height(12.dp))
+    val segmentLength = (pos.segmentEnd - pos.segmentStart).toFloat()
+    val inSegment = (ui.positionMs - pos.segmentStart).coerceIn(0L, pos.segmentEnd - pos.segmentStart).toFloat()
+    Slider(
+        value = dragging ?: inSegment,
+        onValueChange = { dragging = it },
+        onValueChangeFinished = {
+            dragging?.let { player.seekTo(pos.segmentStart + it.toLong()) }
+            dragging = null
+        },
+        valueRange = 0f..maxOf(segmentLength, 1f),
+    )
+    Row(Modifier.fillMaxWidth()) {
+        Text(formatDuration((dragging ?: inSegment).toLong()), style = MaterialTheme.typography.labelSmall)
+        Spacer(Modifier.weight(1f))
+        if (pos.count > 1) {
+            Text(
+                "${if (chapters.size > 1) "Chapter" else "Part"} ${pos.index + 1} of ${pos.count}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.weight(1f))
+        }
+        Text(
+            "-" + formatDuration(((segmentLength - (dragging ?: inSegment)) / maxOf(ui.speed, 0.1f)).toLong()),
+            style = MaterialTheme.typography.labelSmall,
+        )
+    }
+    // With chapters the bar shows one chapter; say how much of the whole book is left too.
+    if (chapters.size > 1 && ui.durationMs > 0) {
+        val left = ((ui.durationMs - ui.positionMs).coerceAtLeast(0L) / maxOf(ui.speed, 0.1f)).toLong()
+        Text(
+            "${(ui.positionMs * 100 / ui.durationMs).coerceIn(0L, 100L)}% of the book · ${durationText(left)} left",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 2.dp),
+        )
+    }
+
+    Spacer(Modifier.height(10.dp))
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconButton(onClick = { previous() }, modifier = Modifier.size(52.dp)) { Icon(AppIcons.SkipPrevious, "Previous", Modifier.size(32.dp)) }
+        IconButton(onClick = { tap(); player.seekBack() }, modifier = Modifier.size(56.dp)) { IconWithLabel(AppIcons.Replay, "30", 38.dp) }
+        FilledIconButton(
+            onClick = { tap(); if (ui.isPlaying) player.pause() else player.play() },
+            modifier = Modifier.size(76.dp),
+            colors = IconButtonDefaults.filledIconButtonColors(),
+        ) {
+            if (ui.buffering && !ui.isPlaying) {
+                CircularProgressIndicator(Modifier.size(32.dp), color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 3.dp)
+            } else {
+                PlayPauseIcon(ui.isPlaying, 42.dp)
+            }
+        }
+        IconButton(onClick = { tap(); player.seekForward() }, modifier = Modifier.size(56.dp)) { IconWithLabel(AppIcons.Forward, "30", 38.dp) }
+        IconButton(onClick = { next() }, modifier = Modifier.size(52.dp)) { Icon(AppIcons.SkipNext, "Next", Modifier.size(32.dp)) }
+    }
+    if (ui.buffering) {
+        Text(
+            "Buffering… ${vm.snapshot?.let { "↓ ${formatBytes(it.downloadRate.toLong())}/s · ${it.peers} peers" } ?: ""}",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+
+    Spacer(Modifier.height(10.dp))
+    PlayerActions(
+        vm = vm,
+        book = book,
+        player = player,
+        ui = ui,
+        segmentEndMs = pos.segmentEnd,
+        hasChapters = chapters.size > 1,
+        segments = pos.count,
+        onChapters = onChapters,
+    )
 }
 
 // ====================================================================== settings & storage

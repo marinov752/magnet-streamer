@@ -128,3 +128,31 @@ fun normalizeMagnet(input: String): String? {
 }
 
 fun booksLabel(n: Int): String = if (n == 1) "1 book" else "$n books"
+
+/** The v1 info-hash of a magnet link as lowercase hex (from hex or base32 btih), or null. */
+fun magnetHash(magnet: String): String? {
+    val v = Regex("xt=urn:btih:([0-9a-zA-Z]+)", RegexOption.IGNORE_CASE).find(magnet)?.groupValues?.get(1) ?: return null
+    return when (v.length) {
+        40 -> v.lowercase().takeIf { h -> h.all { it in '0'..'9' || it in 'a'..'f' } }
+        32 -> base32ToHex(v.uppercase())
+        else -> null
+    }
+}
+
+private fun base32ToHex(s: String): String? {
+    val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    var bits = 0L
+    var n = 0
+    val out = StringBuilder()
+    for (c in s) {
+        val v = alphabet.indexOf(c)
+        if (v < 0) return null
+        bits = (bits shl 5) or v.toLong()
+        n += 5
+        if (n >= 8) {
+            n -= 8
+            out.append("%02x".format(((bits shr n) and 0xff).toInt()))
+        }
+    }
+    return out.toString().takeIf { it.length == 40 }
+}

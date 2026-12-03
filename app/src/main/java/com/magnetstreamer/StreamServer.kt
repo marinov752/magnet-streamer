@@ -32,9 +32,11 @@ class StreamServer private constructor(private val context: android.content.Cont
         val index = parts[2].toIntOrNull() ?: return text(Response.Status.NOT_FOUND, "Bad file index")
 
         return try {
-            val h = TorrentEngine.find(hash)
+            // Right after launch the library is shown before the engine has loaded the torrent:
+            // give it a moment instead of failing playback.
+            val h = waitFor { TorrentEngine.find(hash) }
                 ?: return text(Response.Status.NOT_FOUND, "Torrent not loaded")
-            val ti = h.torrentFile()
+            val ti = waitFor { h.torrentFile() }
                 ?: return text(Response.Status.SERVICE_UNAVAILABLE, "Metadata not ready")
             val fs = ti.files()
             if (index !in 0 until fs.numFiles()) return text(Response.Status.NOT_FOUND, "No such file")
@@ -85,6 +87,15 @@ class StreamServer private constructor(private val context: android.content.Cont
         val id = bookId.toIntOrNull() ?: return text(Response.Status.NOT_FOUND, "Not found")
         val bytes = Covers.jpegBytes(context, hash, id) ?: return text(Response.Status.NOT_FOUND, "No cover")
         return NanoHTTPD.newFixedLengthResponse(Response.Status.OK, "image/jpeg", ByteArrayInputStream(bytes), bytes.size.toLong())
+    }
+
+    private fun <T> waitFor(timeoutMs: Long = 30_000, get: () -> T?): T? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (true) {
+            runCatching(get).getOrNull()?.let { return it }
+            if (System.currentTimeMillis() > deadline) return null
+            Thread.sleep(200)
+        }
     }
 
     private fun text(status: Response.Status, msg: String): Response =
